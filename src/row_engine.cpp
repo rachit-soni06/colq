@@ -23,16 +23,7 @@ std::partial_ordering compare_int_double(std::int64_t a, double b) {
 
 namespace {
 
-// A value inside a row. Strings point into the scan's current chunk, so they are only valid until the next row.
-using Cell = std::variant<std::monostate, std::int64_t, double, std::string_view>;
-using Row = std::vector<Cell>;
-
-Value to_value(const Cell& c) {
-    if (auto* i = std::get_if<std::int64_t>(&c)) return *i;
-    if (auto* d = std::get_if<double>(&c)) return *d;
-    if (auto* s = std::get_if<std::string_view>(&c)) return std::string(*s);
-    return std::monostate{};
-}
+using Row = std::vector<Cell>;   // strings point into the scan's current chunk, valid until the next row
 
 // Both sides are already known to be comparable (both numbers or both strings).
 std::partial_ordering compare(const Cell& a, const Value& b) {
@@ -272,25 +263,22 @@ Result run_row(Reader& reader, const Query& query) {
     std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, bound);
     if (bound.where) plan = std::make_unique<Filter>(std::move(plan), build(*bound.where));
 
+    RowSink sink(bound, limit, result.rows);
     if (bound.grouped) {
+        std::vector<Value> values(bound.aggregates.size());
         for (const auto& group : aggregate(*plan, bound)) {
-            auto& out = result.rows.emplace_back();
-            for (std::size_t i = 0; i < bound.aggregates.size(); ++i)
-                out.push_back(bound.aggregates[i].fn == AggFn::None ? group.keys[bound.aggregates[i].key]
-                                                                    : group.states[i].result());
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = bound.aggregates[i].fn == AggFn::None ? group.keys[bound.aggregates[i].key]
+                                                                  : group.states[i].result();
+            sink.offer([&](std::size_t i) { return view(values[i]); });
         }
     } else {
         plan = std::make_unique<Project>(std::move(plan), bound.output);
         const std::uint64_t wanted = bound.order.empty() ? limit : UINT64_MAX;   // sorting needs every row
         Row row;
-        while (result.rows.size() < wanted && plan->next(row)) {
-            auto& out = result.rows.emplace_back();
-            out.reserve(row.size());
-            for (const auto& c : row) out.push_back(to_value(c));
-            trim_rows(bound, limit, result.rows);
-        }
+        while (result.rows.size() < wanted && plan->next(row)) sink.offer([&](std::size_t i) { return row[i]; });
     }
-    finish_rows(bound, limit, result.rows);
+    sink.finish();
     return result;
 }
 

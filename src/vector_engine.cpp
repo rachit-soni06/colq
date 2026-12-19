@@ -8,7 +8,6 @@
 #include <numeric>
 #include <string_view>
 #include <thread>
-#include <unordered_map>
 
 #include "plan.hpp"
 
@@ -172,94 +171,187 @@ struct AggState {
     }
 };
 
-// Add one row to the state of its group.
-void add_row(AggState& s, const std::vector<Column>& data, std::uint32_t i) {
-    const BoundAggregate& a = s.agg;
-    if (a.fn == AggFn::Sum || a.fn == AggFn::Avg) {
-        const Column& col = data[*a.slot];
-        if (col.type == Type::Double) s.dsum += col.doubles[i];
-        else if (a.fn == AggFn::Avg) s.wide += col.ints[i];
-        else if (__builtin_add_overflow(s.isum, col.ints[i], &s.isum)) throw Error("integer overflow in SUM");
-    } else if (a.fn == AggFn::Min || a.fn == AggFn::Max) {
-        const Column& col = data[*a.slot];
-        const bool lo = a.fn == AggFn::Min;
-        const auto keep = [&](const auto& v, auto& best) {
-            if (s.count == 0 || (lo ? v < best : best < v)) best = v;
-        };
-        switch (col.type) {
-            case Type::Int64: keep(col.ints[i], lo ? s.imin : s.imax); break;
-            case Type::Double: keep(col.doubles[i], lo ? s.dmin : s.dmax); break;
-            case Type::String: keep(col.strings[i], lo ? s.smin : s.smax); break;
-        }
+Cell cell_at(const Column& col, std::size_t i) {
+    switch (col.type) {
+        case Type::Int64: return col.ints[i];
+        case Type::Double: return col.doubles[i];
+        case Type::String: return std::string_view(col.strings[i]);
     }
-    ++s.count;
+    return std::monostate{};
 }
 
-Value value_at(const Column& col, std::size_t i);
+// An open-addressing hash table from a key to a group number. The keys themselves stay with the caller, one per group,
+// so the table holds only numbers: no node and no second copy of the key for each group.
+class GroupIndex {
+public:
+    // `equals(g)` says whether group g has this key. Returns the group, which is size() before the call if it is new.
+    template <class Equals>
+    std::uint32_t find_or_add(std::uint64_t hash, const Equals& equals) {
+        if ((hashes_.size() + 1) * 2 > slots_.size()) grow();
+        for (std::size_t at = hash & (slots_.size() - 1);; at = (at + 1) & (slots_.size() - 1)) {
+            const std::uint32_t entry = slots_[at];
+            if (entry == 0) {
+                hashes_.push_back(hash);
+                slots_[at] = static_cast<std::uint32_t>(hashes_.size());
+                return slots_[at] - 1;
+            }
+            if (hashes_[entry - 1] == hash && equals(entry - 1)) return entry - 1;
+        }
+    }
+    std::size_t size() const { return hashes_.size(); }
+
+private:
+    void grow() {
+        slots_.assign(std::max<std::size_t>(1024, slots_.size() * 2), 0);
+        for (std::size_t g = 0; g < hashes_.size(); ++g) {
+            std::size_t at = hashes_[g] & (slots_.size() - 1);
+            while (slots_[at] != 0) at = (at + 1) & (slots_.size() - 1);
+            slots_[at] = static_cast<std::uint32_t>(g + 1);
+        }
+    }
+    std::vector<std::uint32_t> slots_;    // group number + 1; 0 is empty
+    std::vector<std::uint64_t> hashes_;   // per group
+};
+
+std::uint64_t hash_int(std::int64_t v) {   // spread neighbouring integers over the table
+    std::uint64_t h = static_cast<std::uint64_t>(v) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
 
 // Hash aggregation a batch at a time: first find the group of every selected row, then run one loop per aggregate.
+// Everything about the groups is stored in flat arrays indexed by group number.
 struct Groups {
+    struct Totals {                  // one per result column; only the array its function and type need is used
+        std::vector<std::int64_t> ints;
+        std::vector<double> doubles;
+        std::vector<Wide> wide;
+        std::vector<std::string> strings;
+    };
+
     const Plan& plan;
-    std::vector<AggState> initial;
-    std::vector<std::vector<Value>> keys;           // per group
-    std::vector<std::vector<AggState>> states;      // per aggregate, then per group
-    std::unordered_map<std::int64_t, std::uint32_t> by_int;   // used when grouping by one integer column
-    std::unordered_map<std::string, std::uint32_t> by_bytes;  // one string column, or anything else
-    std::vector<std::uint32_t> ids;                 // group of each selected row in the current batch
+    GroupIndex index;
+    std::vector<Column> keys;        // one per GROUP BY column, one value per group
+    std::vector<std::string> encoded;   // per group; only for keys that are not one integer or one string
+    std::vector<std::int64_t> size;  // rows per group, which is also every COUNT (there are no NULLs)
+    std::vector<Totals> totals;
+    std::vector<std::uint32_t> ids;  // group of each selected row in the current batch
     std::string key;
+    bool encodes_ = false;            // whether `key` holds the bytes of the row being looked up
 
-    Groups(const Plan& p, const std::vector<AggState>& init) : plan(p), initial(init), states(init.size()) {}
+    explicit Groups(const Plan& p) : plan(p), keys(p.group_slots.size()), totals(p.aggregates.size()) {}
 
-    std::uint32_t add_group(const std::vector<Column>& data, std::uint32_t row) {
-        auto& k = keys.emplace_back();
-        for (const std::size_t s : plan.group_slots) k.push_back(value_at(data[s], row));
-        for (std::size_t a = 0; a < initial.size(); ++a) states[a].push_back(initial[a]);
-        return static_cast<std::uint32_t>(keys.size() - 1);
+    // MIN and MAX start from the first row's value, sums from zero.
+    void add_group(const std::vector<Column>& data, std::uint32_t row) {
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            const Column& col = data[plan.group_slots[k]];
+            keys[k].type = col.type;
+            if (col.type == Type::Int64) keys[k].ints.push_back(col.ints[row]);
+            else if (col.type == Type::Double) keys[k].doubles.push_back(col.doubles[row]);
+            else keys[k].strings.push_back(col.strings[row]);
+        }
+        size.push_back(0);
+        for (std::size_t a = 0; a < totals.size(); ++a) {
+            const BoundAggregate& agg = plan.aggregates[a];
+            Totals& t = totals[a];
+            if (agg.fn == AggFn::Sum && agg.type == Type::Int64) t.ints.push_back(0);
+            else if (agg.fn == AggFn::Avg && agg.type == Type::Int64) t.wide.push_back(0);
+            else if (agg.fn == AggFn::Sum || agg.fn == AggFn::Avg) t.doubles.push_back(0);
+            else if (agg.fn == AggFn::Min || agg.fn == AggFn::Max) {
+                const Column& col = data[*agg.slot];
+                if (col.type == Type::Int64) t.ints.push_back(col.ints[row]);
+                else if (col.type == Type::Double) t.doubles.push_back(col.doubles[row]);
+                else t.strings.push_back(col.strings[row]);
+            }
+        }
     }
 
-    template <class Map, class KeyOf>
-    void find(const std::vector<Column>& data, const Selection& sel, Map& map, KeyOf key_of) {
+    template <class HashOf, class Equals>
+    void find(const std::vector<Column>& data, const Selection& sel, const HashOf& hash_of, const Equals& equals) {
         for (std::size_t k = 0; k < sel.size(); ++k) {
-            const auto [it, added] = map.try_emplace(key_of(sel[k]), static_cast<std::uint32_t>(keys.size()));
-            if (added) add_group(data, sel[k]);
-            ids[k] = it->second;
+            const std::uint32_t row = sel[k];
+            const std::uint64_t hash = hash_of(row);
+            const std::size_t before = index.size();
+            ids[k] = index.find_or_add(hash, [&](std::uint32_t g) { return equals(g, row); });
+            if (ids[k] == before) {
+                add_group(data, row);
+                if (encodes_) encoded.push_back(key);
+            }
+        }
+    }
+
+    void find_groups(const std::vector<Column>& data, const Selection& sel) {
+        ids.resize(sel.size());
+        const Column& first = data[plan.group_slots[0]];
+        if (plan.group_slots.size() == 1 && first.type == Type::Int64) {
+            find(data, sel, [&](std::uint32_t i) { return hash_int(first.ints[i]); },
+                 [&](std::uint32_t g, std::uint32_t i) { return keys[0].ints[g] == first.ints[i]; });
+        } else if (plan.group_slots.size() == 1 && first.type == Type::String) {
+            find(data, sel, [&](std::uint32_t i) { return checksum64(first.strings[i].data(), first.strings[i].size()); },
+                 [&](std::uint32_t g, std::uint32_t i) { return keys[0].strings[g] == first.strings[i]; });
+        } else {
+            encodes_ = true;
+            find(data, sel,
+                 [&](std::uint32_t i) {
+                     key.clear();
+                     for (const std::size_t s : plan.group_slots) {
+                         const Column& col = data[s];
+                         if (col.type == Type::Int64) append_key(key, col.ints[i]);
+                         else if (col.type == Type::Double) append_key(key, col.doubles[i]);
+                         else append_key(key, std::string_view(col.strings[i]));
+                     }
+                     return checksum64(key.data(), key.size());
+                 },
+                 [&](std::uint32_t g, std::uint32_t) { return encoded[g] == key; });
         }
     }
 
     void add(const std::vector<Column>& data, const Selection& sel) {
-        ids.resize(sel.size());
-        const Column& first = data[plan.group_slots[0]];
-        if (plan.group_slots.size() == 1 && first.type == Type::Int64) {
-            find(data, sel, by_int, [&](std::uint32_t i) { return first.ints[i]; });
-        } else if (plan.group_slots.size() == 1 && first.type == Type::String) {
-            find(data, sel, by_bytes, [&](std::uint32_t i) -> const std::string& { return first.strings[i]; });
-        } else {
-            find(data, sel, by_bytes, [&](std::uint32_t i) -> const std::string& {
-                key.clear();
-                for (const std::size_t s : plan.group_slots) {
-                    const Column& col = data[s];
-                    if (col.type == Type::Int64) append_key(key, col.ints[i]);
-                    else if (col.type == Type::Double) append_key(key, col.doubles[i]);
-                    else append_key(key, std::string_view(col.strings[i]));
-                }
-                return key;
-            });
+        find_groups(data, sel);
+        for (std::size_t a = 0; a < totals.size(); ++a) {
+            const BoundAggregate& agg = plan.aggregates[a];
+            if (agg.fn == AggFn::None || agg.fn == AggFn::Count) continue;
+            const Column& col = data[*agg.slot];
+            Totals& t = totals[a];
+            const auto each = [&](const auto& step) {
+                for (std::size_t k = 0; k < sel.size(); ++k) step(ids[k], sel[k]);
+            };
+            const auto extreme = [&](const auto& values, auto& best) {
+                if (agg.fn == AggFn::Min) each([&](auto g, auto i) { if (values[i] < best[g]) best[g] = values[i]; });
+                else each([&](auto g, auto i) { if (best[g] < values[i]) best[g] = values[i]; });
+            };
+            if (agg.fn == AggFn::Sum && col.type == Type::Int64) {
+                bool overflow = false;
+                each([&](auto g, auto i) { overflow |= __builtin_add_overflow(t.ints[g], col.ints[i], &t.ints[g]); });
+                if (overflow) throw Error("integer overflow in SUM");
+            } else if (agg.fn == AggFn::Avg && col.type == Type::Int64) {
+                each([&](auto g, auto i) { t.wide[g] += col.ints[i]; });
+            } else if (agg.fn == AggFn::Sum || agg.fn == AggFn::Avg) {
+                each([&](auto g, auto i) { t.doubles[g] += col.doubles[i]; });
+            } else if (col.type == Type::Int64) {
+                extreme(col.ints, t.ints);
+            } else if (col.type == Type::Double) {
+                extreme(col.doubles, t.doubles);
+            } else {
+                extreme(col.strings, t.strings);
+            }
         }
-        for (std::size_t a = 0; a < initial.size(); ++a) {
-            if (initial[a].agg.fn == AggFn::None) continue;
-            for (std::size_t k = 0; k < sel.size(); ++k) add_row(states[a][ids[k]], data, sel[k]);
-        }
+        for (const std::uint32_t g : ids) ++size[g];
+    }
+
+    // Result column `a` of group `g`.
+    Cell result(std::size_t g, std::size_t a) const {
+        const BoundAggregate& agg = plan.aggregates[a];
+        const Totals& t = totals[a];
+        if (agg.fn == AggFn::None) return cell_at(keys[agg.key], g);
+        if (agg.fn == AggFn::Count) return size[g];
+        const bool is_int = agg.type == Type::Int64;
+        if (agg.fn == AggFn::Avg)
+            return (is_int ? static_cast<double>(t.wide[g]) : t.doubles[g]) / static_cast<double>(size[g]);
+        if (is_int) return t.ints[g];
+        if (agg.type == Type::Double) return t.doubles[g];
+        return std::string_view(t.strings[g]);
     }
 };
-
-Value value_at(const Column& col, std::size_t i) {
-    switch (col.type) {
-        case Type::Int64: return col.ints[i];
-        case Type::Double: return col.doubles[i];
-        case Type::String: return col.strings[i];
-    }
-    return std::monostate{};
-}
 
 // One chunk, decoded and filtered: the part of the work that is independent between chunks.
 struct Loaded {
@@ -301,7 +393,8 @@ Result run_vector(Reader& reader, const Query& query, unsigned threads) {
     std::vector<AggState> aggs;
     for (const auto& a : plan.aggregates) aggs.push_back({a, 0, 0, 0, 0, 0, 0, 0, {}, {}, 0});
     const bool by_key = !plan.group_slots.empty();
-    Groups groups(plan, aggs);
+    Groups groups(plan);
+    RowSink sink(plan, limit, result.rows);
     const std::uint64_t wanted = plan.order.empty() ? limit : UINT64_MAX;   // sorting needs every row
 
     const auto& columns = reader.meta().columns;
@@ -325,10 +418,7 @@ Result run_vector(Reader& reader, const Query& query, unsigned threads) {
                 for (auto& a : aggs) a.add(chunk.data, sel);
             } else {
                 for (std::size_t k = 0; k < sel.size() && result.rows.size() < wanted; ++k) {
-                    auto& out = result.rows.emplace_back();
-                    out.reserve(plan.output.size());
-                    for (const std::size_t s : plan.output) out.push_back(value_at(chunk.data[s], sel[k]));
-                    trim_rows(plan, limit, result.rows);
+                    sink.offer([&](std::size_t i) { return cell_at(chunk.data[plan.output[i]], sel[k]); });
                 }
             }
         }
@@ -348,17 +438,14 @@ Result run_vector(Reader& reader, const Query& query, unsigned threads) {
     }
 
     if (by_key) {
-        for (std::size_t g = 0; g < groups.keys.size(); ++g) {
-            auto& out = result.rows.emplace_back();
-            for (std::size_t i = 0; i < plan.aggregates.size(); ++i)
-                out.push_back(plan.aggregates[i].fn == AggFn::None ? groups.keys[g][plan.aggregates[i].key]
-                                                                   : groups.states[i][g].result());
-        }
+        for (std::size_t g = 0; g < groups.size.size(); ++g)
+            sink.offer([&](std::size_t i) { return groups.result(g, i); });
     } else if (plan.grouped) {
-        result.rows.emplace_back();
-        for (const auto& a : aggs) result.rows.back().push_back(a.result());
+        std::vector<Value> values;
+        for (const auto& a : aggs) values.push_back(a.result());
+        sink.offer([&](std::size_t i) { return view(values[i]); });
     }
-    finish_rows(plan, limit, result.rows);
+    sink.finish();
     return result;
 }
 

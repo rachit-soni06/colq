@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "colq/query.hpp"
@@ -43,15 +44,56 @@ struct Plan {
 
 Plan make_plan(const Reader& reader, const Query& query);
 
+// A value that borrows its string, so that it can be looked at without being copied.
+using Cell = std::variant<std::monostate, std::int64_t, double, std::string_view>;
+Value to_value(const Cell& c);
+Cell view(const Value& v);
+// Sort order: NULL first, then NaN, then everything else.
+bool cell_less(const Cell& a, const Cell& b);
+
 // False only if the zone maps prove that no row of this chunk passes the filter.
 bool chunk_may_match(const Plan& plan, const FileMeta& meta, std::size_t chunk);
 
-// For ORDER BY with a small LIMIT: now and then throw away rows that can no longer make the result, so that memory
-// stays proportional to the limit. Call after appending a row.
-void trim_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows);
+// Collects result rows and applies ORDER BY and LIMIT. With both, a row that cannot make the result is rejected
+// before it is built, and the rows kept are trimmed now and then, so memory stays proportional to the limit.
+class RowSink {
+public:
+    RowSink(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows)
+        : plan_(plan), limit_(limit), rows_(rows),
+          width_(plan.grouped ? plan.aggregates.size() : plan.output.size()) {}
 
-// ORDER BY, then LIMIT, then drop the columns that were only there for sorting.
-void finish_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows);
+    // `get(i)` returns column i of the row as a Cell.
+    template <class Get>
+    void offer(const Get& get) {
+        if (!cutoff_.empty() && !precedes_cutoff(get)) return;
+        auto& row = rows_.emplace_back();
+        row.reserve(width_);
+        for (std::size_t i = 0; i < width_; ++i) row.push_back(to_value(get(i)));
+        if (!plan_.order.empty() && rows_.size() >= 8192 && rows_.size() / 2 >= limit_) trim();
+    }
+
+    // Sort, cut to the limit, and drop the columns that were only there for sorting.
+    void finish();
+
+private:
+    template <class Get>
+    bool precedes_cutoff(const Get& get) const {
+        for (const auto& [column, descending] : plan_.order) {
+            const Cell x = get(column), y = view(cutoff_[column]);
+            if (cell_less(x, y)) return !descending;
+            if (cell_less(y, x)) return descending;
+        }
+        return false;   // a tie: the earlier row wins
+    }
+    void sort();
+    void trim();
+
+    const Plan& plan_;
+    std::uint64_t limit_;
+    std::vector<std::vector<Value>>& rows_;
+    std::size_t width_;
+    std::vector<Value> cutoff_;   // the last row that survived the latest trim
+};
 
 // Append one group-by value to a hash key. Equal values give equal bytes (all NaNs are one group, as are +0 and -0).
 void append_key(std::string& key, std::int64_t v);

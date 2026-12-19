@@ -14,12 +14,12 @@ SQLite 3.46.1. Median milliseconds (fastest-slowest) over 15 rounds:
 
 | Query | row engine | vector, 1 thread | vector, 8 threads | 8 threads, no skipping | 8 threads, uncompressed | SQLite |
 |---|---|---|---|---|---|---|
-| Total | 38 (34-47) | 27 (24-39) | 22 (19-29) | 22 (19-26) | 29 (24-36) | 266 (232-293) |
-| Filter on two columns | 87 (77-94) | 36 (25-40) | 40 (34-47) | 35 (31-40) | 80 (70-89) | 196 (184-216) |
-| Filter that skips half | 44 (43-62) | 21 (20-34) | 16 (13-18) | 20 (18-22) | 22 (20-24) | 196 (191-219) |
-| Group, few groups | 126 (121-136) | 87 (80-98) | 99 (93-103) | 95 (85-100) | 112 (100-121) | 1159 (1117-1208) |
-| Group, millions of groups | 15348 (13146-19049) | 8947 (7865-11628) | 9669 (8125-13172) | 10372 (8776-13087) | 10002 (8907-13358) | 2826 (2119-4078) |
-| Top 10 rows | 1243 (1207-2734) | 1215 (1147-2734) | 1287 (1217-1782) | 1295 (1249-2092) | 1301 (1254-1952) | 323 (278-772) |
+| Total | 32 (31-39) | 23 (22-25) | 19 (16-21) | 19 (18-21) | 24 (21-27) | 215 (204-257) |
+| Filter on two columns | 80 (73-92) | 33 (25-56) | 37 (33-41) | 34 (31-38) | 77 (71-84) | 183 (179-211) |
+| Filter that skips half | 42 (41-57) | 20 (19-21) | 14 (13-17) | 18 (16-22) | 21 (20-22) | 187 (185-210) |
+| Group, few groups | 121 (119-141) | 79 (71-93) | 92 (82-107) | 90 (83-101) | 104 (98-115) | 1093 (1076-1112) |
+| Group, millions of groups | 6019 (5736-6833) | 1117 (1097-1214) | 1179 (1132-1310) | 1239 (1207-1613) | 1226 (1171-1632) | 2287 (2132-3193) |
+| Top 10 rows | 366 (302-451) | 237 (206-280) | 247 (232-305) | 270 (232-320) | 292 (251-340) | 410 (310-492) |
 
 <details><summary>The queries</summary>
 
@@ -41,10 +41,10 @@ SQLite 3.46.1. Median milliseconds (fastest-slowest) over 15 rounds:
 
 ### What helped
 
-- **Vectorised execution:** 1.4 to 2.4 times faster than the row engine on totals and filters, 1.7 times on the
-  million-group query, and no help for top 10.
-- **Compression:** halved the time of the two-column filter and took the file from 203 MB to 120 MB. It is only
-  slightly smaller than the CSV because most page titles are unique.
+- **Vectorised execution:** 1.4 to 2.4 times faster than the row engine on everything except the million-group query.
+  The 5 times there is mostly the vectorised engine's more compact group table, not batching.
+- **Compression:** more than halved the time of the two-column filter and took the file from 203 MB to 120 MB. It is
+  only slightly smaller than the CSV because most page titles are unique.
 - **A faster checksum:** verifying chunks with a byte-at-a-time hash was once the largest cost of reading them.
   Replacing it with XXH64 took one 24 MB column from about 27 ms to under 2 ms (measured on synthetic data).
 
@@ -52,17 +52,24 @@ SQLite 3.46.1. Median milliseconds (fastest-slowest) over 15 rounds:
 
 - **Threads:** only chunk loading and filtering run in parallel; aggregation and sorting use one thread. Where those
   dominate, 8 threads are no faster than 1.
-- **Zone maps:** skipping half the chunks saved about 4 ms of 20, and they cannot help when values are not clustered.
+- **Zone maps:** skipping half the chunks saved about 4 ms of 18, and they cannot help when values are not clustered.
 
-### Where colq loses to SQLite
+### Two losses to SQLite, and their fixes
 
-- **Millions of groups (about 3 times slower).** A profile shows time spread across the hash table and per-group
-  totals, memory allocation, and sorting all the groups to return ten. Each group's state is much larger than it needs
-  to be.
-- **Top 10 (about 4 times slower).** Every row is built as a result row, strings included, before it is compared.
+The first run of this benchmark had colq well behind on two queries (vectorised, one thread):
 
-Scans are 9 to 13 times faster than SQLite, but that is the easy case for a column store: SQLite reads whole rows,
-here without any index. With suitable indexes SQLite would do far better on selective filters.
+| Query | Before | After | SQLite, same run as "after" |
+|---|---|---|---|
+| Group, millions of groups | 8947 ms | 1117 ms | 2287 ms |
+| Top 10 rows | 1215 ms | 237 ms | 410 ms |
+
+- **Grouping** kept a large object and several small allocations for every group, then sorted all the groups to return
+  ten. Group keys and totals are now flat arrays indexed by group number, found through an open-addressing hash table.
+- **Top 10** built every row as a result, strings included, before comparing it. A row that cannot make the `LIMIT` is
+  now rejected before it is built. Groups go through the same check.
+
+On totals and filters, colq on one thread is 5 to 9 times faster than SQLite. That is the easy case for a column store:
+SQLite reads whole rows, here without any index. With suitable indexes SQLite would do far better on selective filters.
 
 ### Reading the numbers
 

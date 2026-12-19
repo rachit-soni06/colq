@@ -291,3 +291,34 @@ TEST(query_switches_change_the_work_but_not_the_answer) {
     CHECK(run_row(b, q).rows == expected);
     CHECK(b.bytes_read() > 8 * a.bytes_read());
 }
+
+// Thousands of groups, so that the group table grows several times and ORDER BY ... LIMIT trims while collecting.
+TEST(query_many_groups) {
+    std::mt19937 rng(11);
+    std::vector<std::int64_t> id, v;
+    std::vector<std::string> word, other;
+    std::vector<double> d;
+    for (int i = 0; i < 60000; ++i) {
+        id.push_back(i % 20000);
+        word.push_back("key-" + std::to_string(i % 20000));
+        v.push_back(static_cast<int>(rng() % 100));
+        other.push_back(std::to_string(rng() % 1000));
+        d.push_back(static_cast<int>(rng() % 64) / 8.0);
+    }
+    File f("groups.colq", Table{{ints("id", id), strings("w", word), ints("v", v), strings("o", other), doubles("d", d)}},
+           7000);
+    const std::string aggregates = "count(*), sum(v), min(v), max(o), min(o), avg(v), sum(d), max(d), avg(d)";
+    for (const char* key : {"id", "w", "id, w", "d, id"}) {
+        const std::string select = "SELECT " + std::string(key) + ", " + aggregates + " FROM t GROUP BY " + key;
+        const Result all = run(f, parse_sql(select));
+        CHECK(all.rows.size() >= 20000);
+        const std::string ordered = select + " ORDER BY sum(v) DESC, max(o)";   // many ties
+        Rows sorted = run(f, parse_sql(ordered)).rows;
+        sorted.resize(30);
+        CHECK(run(f, parse_sql(ordered + " LIMIT 30")).rows == sorted);
+    }
+    // one group checked by hand
+    std::int64_t sum = 0;
+    for (int i = 5; i < 60000; i += 20000) sum += v[static_cast<std::size_t>(i)];
+    CHECK(run(f, parse_sql("SELECT count(*), sum(v) FROM t WHERE id = 5 GROUP BY w")).rows == (Rows{{I(3), I(sum)}}));
+}

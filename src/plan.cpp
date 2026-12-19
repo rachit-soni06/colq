@@ -126,30 +126,7 @@ Plan make_plan(const Reader& reader, const Query& query) {
 
 namespace {
 
-// NULL sorts first, then NaN, then everything else. A column holds one type, so numbers never meet strings.
-bool value_less(const Value& a, const Value& b) {
-    const auto rank = [](const Value& v) {
-        if (std::holds_alternative<std::monostate>(v)) return 0;
-        const auto* d = std::get_if<double>(&v);
-        return d && std::isnan(*d) ? 1 : 2;
-    };
-    const int x = rank(a), y = rank(b);
-    if (x != y) return x < y;
-    return x == 2 && a < b;
-}
-
 void append_raw(std::string& key, const void* p, std::size_t n) { key.append(static_cast<const char*>(p), n); }
-
-void sort_rows(const Plan& plan, std::vector<std::vector<Value>>& rows) {
-    std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
-        for (const auto& [column, descending] : plan.order) {
-            const Value &x = a[column], &y = b[column];
-            if (value_less(x, y)) return !descending;
-            if (value_less(y, x)) return descending;
-        }
-        return false;
-    });
-}
 
 // Whether some value in [min, max] could satisfy `value op literal`, given how min and max compare with the literal.
 bool range_may_match(CmpOp op, std::partial_ordering min, std::partial_ordering max) {
@@ -193,16 +170,52 @@ bool chunk_may_match(const Plan& plan, const FileMeta& meta, std::size_t chunk) 
     return !plan.where || !plan.skip_chunks || may_match(*plan.where, plan, meta, chunk);
 }
 
-void trim_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows) {
-    if (plan.order.empty() || rows.size() < 8192 || rows.size() / 2 < limit) return;
-    sort_rows(plan, rows);   // stable, so among equal rows the earlier ones are the ones kept
-    rows.resize(static_cast<std::size_t>(limit));
+Value to_value(const Cell& c) {
+    if (auto* i = std::get_if<std::int64_t>(&c)) return *i;
+    if (auto* d = std::get_if<double>(&c)) return *d;
+    if (auto* s = std::get_if<std::string_view>(&c)) return std::string(*s);
+    return std::monostate{};
 }
 
-void finish_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows) {
-    if (!plan.order.empty()) sort_rows(plan, rows);
-    if (rows.size() > limit) rows.resize(static_cast<std::size_t>(limit));
-    for (auto& row : rows) row.resize(plan.names.size());
+Cell view(const Value& v) {
+    if (auto* i = std::get_if<std::int64_t>(&v)) return *i;
+    if (auto* d = std::get_if<double>(&v)) return *d;
+    if (auto* s = std::get_if<std::string>(&v)) return std::string_view(*s);
+    return std::monostate{};
+}
+
+bool cell_less(const Cell& a, const Cell& b) {   // a column holds one type, so numbers never meet strings
+    const auto rank = [](const Cell& c) {
+        if (std::holds_alternative<std::monostate>(c)) return 0;
+        const auto* d = std::get_if<double>(&c);
+        return d && std::isnan(*d) ? 1 : 2;
+    };
+    const int x = rank(a), y = rank(b);
+    if (x != y) return x < y;
+    return x == 2 && a < b;
+}
+
+void RowSink::sort() {
+    std::stable_sort(rows_.begin(), rows_.end(), [&](const auto& a, const auto& b) {
+        for (const auto& [column, descending] : plan_.order) {
+            const Cell x = view(a[column]), y = view(b[column]);
+            if (cell_less(x, y)) return !descending;
+            if (cell_less(y, x)) return descending;
+        }
+        return false;
+    });
+}
+
+void RowSink::trim() {
+    sort();   // stable, so among equal rows the earlier ones are the ones kept
+    rows_.resize(static_cast<std::size_t>(limit_));
+    cutoff_ = rows_.back();
+}
+
+void RowSink::finish() {
+    if (!plan_.order.empty()) sort();
+    if (rows_.size() > limit_) rows_.resize(static_cast<std::size_t>(limit_));
+    for (auto& row : rows_) row.resize(plan_.names.size());
 }
 
 void append_key(std::string& key, std::int64_t v) { append_raw(key, &v, sizeof v); }
