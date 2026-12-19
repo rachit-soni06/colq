@@ -1,0 +1,7 @@
+build*/
+*.colq
+*.csv
+.vscode/
+.vs/
+*.exe
+*.o
