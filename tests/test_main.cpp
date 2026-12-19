@@ -86,13 +86,69 @@ TEST(zone_maps_record_min_and_max_per_chunk) {
     CHECK(d[0].min_d == -1.5 && d[1].max_d == 3.25);
 }
 
+TEST(checksum_matches_xxh64) {                                   // values from the official xxhsum tool
+    CHECK(checksum64("", 0) == 0xEF46DB3751D8E999ull);
+    CHECK(checksum64("abc", 3) == 0x44BC2CF5AD770999ull);
+    std::string s;
+    for (int i = 0; i < 101; ++i) s += static_cast<char>('a' + i % 26);
+    CHECK(checksum64(s.data(), s.size()) == 0xa4b6a0a94b98ab61ull);
+}
+
+TEST(every_encoding_roundtrips) {
+    TempFile f("encodings.colq");
+    const auto lo = std::numeric_limits<std::int64_t>::min(), hi = std::numeric_limits<std::int64_t>::max();
+    Table t;
+    t.columns = {{"constant", Type::Int64, {}, {}, {}}, {"byte", Type::Int64, {}, {}, {}}, {"short", Type::Int64, {}, {}, {}},
+                 {"int", Type::Int64, {}, {}, {}},      {"wide", Type::Int64, {}, {}, {}}, {"edge", Type::Int64, {}, {}, {}},
+                 {"repeats", Type::String, {}, {}, {}}, {"unique", Type::String, {}, {}, {}},
+                 {"many", Type::String, {}, {}, {}}};
+    for (std::int64_t i = 0; i < 2000; ++i) {
+        t.columns[0].ints.push_back(-7);
+        t.columns[1].ints.push_back(-100 + i % 256);
+        t.columns[2].ints.push_back(i * 30);
+        t.columns[3].ints.push_back(i * 100000);
+        t.columns[4].ints.push_back(i % 2 ? lo : hi);
+        t.columns[5].ints.push_back(hi - i % 3);                 // packed next to the top of the range
+        t.columns[6].strings.push_back(i % 3 ? "a fairly long repeated value" : "");
+        t.columns[7].strings.push_back(std::to_string(i));
+        t.columns[8].strings.push_back("word-number-" + std::to_string(i % 300));   // needs 2-byte indexes
+    }
+    write_table(f.path, t);
+    Reader r(f.path);
+    for (int c = 0; c < 6; ++c) CHECK(r.read_column(c).ints == t.columns[static_cast<std::size_t>(c)].ints);
+    for (int c = 6; c < 9; ++c) CHECK(r.read_column(c).strings == t.columns[static_cast<std::size_t>(c)].strings);
+    CHECK(r.meta().columns[0].chunks[0].bytes == 1 + 8 + 1);
+    CHECK(r.meta().columns[1].chunks[0].bytes == 1 + 8 + 1 + 2000);
+    CHECK(r.meta().columns[6].chunks[0].bytes < 2100);
+}
+
+TEST(damaged_payloads_with_valid_checksums_are_rejected) {
+    const Column strings{"s", Type::String, {}, {}, {"aa", "aa", "aa", "aa", "aa", "aa"}};
+    const Column ints{"i", Type::Int64, {1, 2, 3}, {}, {}};
+    for (const Column* col : {&strings, &ints}) {
+        ChunkMeta meta;
+        const std::string good = encode_chunk(*col, 0, col->size(), meta);
+        Column out;
+        for (std::size_t keep = 0; keep < good.size(); ++keep)   // every truncation
+            CHECK_THROWS(decode_chunk(col->type, good.data(), keep, meta.rows, out));
+        std::string bad = good;
+        bad[0] = 9;
+        CHECK_THROWS(decode_chunk(col->type, bad.data(), bad.size(), meta.rows, out));
+        if (col == &strings) {
+            bad = good;
+            bad.back() = 5;                                      // index past the dictionary
+            CHECK_THROWS(decode_chunk(col->type, bad.data(), bad.size(), meta.rows, out));
+        }
+    }
+}
+
 TEST(reading_one_column_touches_only_that_column) {
     TempFile f("selective.colq");
     write_table(f.path, sample(1000), 100);
     Reader all(f.path), one(f.path);
     for (int c = 0; c < 3; ++c) all.read_column(c);
     one.read_column(0);
-    CHECK(one.bytes_read() == 1000 * 8);
+    CHECK(one.bytes_read() == 10 * (1 + 8 + 1 + 100 * 2));    // 10 packed chunks, each spanning < 65536
     CHECK(one.bytes_read() < all.bytes_read() / 2);
 }
 

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <string>
 
@@ -17,13 +18,14 @@ void usage() {
                  "  colq import <in.csv> <out.colq>     convert a CSV file to the columnar format\n"
                  "  colq info   <file.colq>             schema, row count, chunks and size\n"
                  "  colq head   <file.colq> [n]         print the first n rows (default 10)\n"
-                 "  colq sql    <file.colq> \"SELECT ... FROM t ...\" [--engine row|vector]\n"
+                 "  colq sql    <file.colq> \"SELECT ... FROM t ...\" [--engine row|vector] [--threads n]\n"
                  "  colq query  <file.colq> [options]   run a query given as options\n"
                  "      --select a,b          columns to print (default: all)\n"
                  "      --agg count,sum:x     aggregates: count, count:x, sum:x, min:x, max:x, avg:x\n"
                  "      --where x gt 5        eq ne lt le gt ge; repeat to AND conditions\n"
                  "      --limit n             at most n result rows\n"
-                 "      --engine row|vector   how to execute (default: vector)\n";
+                 "      --engine row|vector   how to execute (default: vector)\n"
+                 "      --threads n           vector engine threads (default: one per core, at most 8)\n";
 }
 
 std::string csv_field(const std::string& s) {
@@ -123,16 +125,36 @@ Predicate condition(const Reader& r, const std::string& column, const std::strin
     return Predicate::compare(column, it->second, std::move(literal));
 }
 
-using Engine = Result (*)(Reader&, const Query&);
+struct Engine {
+    bool row = false;
+    unsigned threads = 0;   // 0: let the engine choose
 
-Engine engine_named(const std::string& name) {
-    if (name != "row" && name != "vector") throw Error("--engine must be row or vector");
-    return name == "row" ? run_row : run_vector;
-}
+    // Handles --engine and --threads; returns false for any other option.
+    bool option(const std::string& name, const std::function<const std::string&()>& value) {
+        if (name == "--engine") {
+            const std::string& v = value();
+            if (v != "row" && v != "vector") throw Error("--engine must be row or vector");
+            row = v == "row";
+        } else if (name == "--threads") {
+            const std::string& v = value();
+            auto [p, ec] = std::from_chars(v.data(), v.data() + v.size(), threads);
+            if (ec != std::errc() || p != v.data() + v.size() || threads < 1 || threads > 256)
+                throw Error("--threads needs a number from 1 to 256");
+        } else {
+            return false;
+        }
+        return true;
+    }
 
-int run_and_print(Reader& r, const Query& q, Engine engine) {
+    Result run(Reader& r, const Query& q) const {
+        if (row) return run_row(r, q);
+        return threads ? run_vector(r, q, threads) : run_vector(r, q);
+    }
+};
+
+int run_and_print(Reader& r, const Query& q, const Engine& engine) {
     const auto start = std::chrono::steady_clock::now();
-    const Result res = engine(r, q);
+    const Result res = engine.run(r, q);
     const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
     for (std::size_t c = 0; c < res.names.size(); ++c) std::cout << (c ? "," : "") << csv_field(res.names[c]);
     std::cout << '\n';
@@ -147,7 +169,7 @@ int run_and_print(Reader& r, const Query& q, Engine engine) {
 int cmd_query(const std::string& path, const std::vector<std::string>& args) {
     Reader r(path);
     Query q;
-    auto engine = run_vector;
+    Engine engine;
     std::vector<Predicate> where;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& opt = args[i];
@@ -174,9 +196,7 @@ int cmd_query(const std::string& path, const std::vector<std::string>& args) {
             std::uint64_t n;
             if (!parse_all(value(), n)) throw Error("--limit needs a whole number");
             q.limit = n;
-        } else if (opt == "--engine") {
-            engine = engine_named(value());
-        } else {
+        } else if (!engine.option(opt, value)) {
             throw Error("unknown option: " + opt);
         }
     }
@@ -186,9 +206,15 @@ int cmd_query(const std::string& path, const std::vector<std::string>& args) {
 }
 
 int cmd_sql(const std::string& path, const std::string& sql, const std::vector<std::string>& args) {
-    Engine engine = run_vector;
-    if (args.size() == 2 && args[0] == "--engine") engine = engine_named(args[1]);
-    else if (!args.empty()) throw Error("unknown option: " + args[0]);
+    Engine engine;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string& opt = args[i];
+        auto value = [&]() -> const std::string& {
+            if (++i >= args.size()) throw Error("missing value for " + opt);
+            return args[i];
+        };
+        if (!engine.option(opt, value)) throw Error("unknown option: " + opt);
+    }
     Reader r(path);
     return run_and_print(r, parse_sql(sql), engine);
 }

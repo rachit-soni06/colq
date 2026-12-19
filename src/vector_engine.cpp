@@ -3,9 +3,11 @@
 // and operator are decided once per batch instead of once per value.
 #include <algorithm>
 #include <functional>
+#include <future>
 #include <limits>
 #include <numeric>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 #include "plan.hpp"
@@ -259,9 +261,36 @@ Value value_at(const Column& col, std::size_t i) {
     return std::monostate{};
 }
 
+// One chunk, decoded and filtered: the part of the work that is independent between chunks.
+struct Loaded {
+    std::vector<Column> data;
+    Selection selected;
+};
+
+Loaded load_chunk(Reader& reader, const Plan& plan, std::size_t chunk) {
+    Loaded out;
+    const std::size_t rows = reader.meta().columns[0].chunks[chunk].rows;
+    for (const int c : plan.columns) {
+        out.data.push_back(reader.read_chunk(c, chunk));
+        if (out.data.back().size() != rows) throw Error("corrupt file: columns have different chunk sizes");
+    }
+    Selection batch;
+    for (std::size_t begin = 0; begin < rows; begin += kBatch) {
+        batch.resize(std::min(kBatch, rows - begin));
+        std::iota(batch.begin(), batch.end(), static_cast<std::uint32_t>(begin));
+        const Selection passed = plan.where ? apply(*plan.where, out.data, batch) : batch;
+        out.selected.insert(out.selected.end(), passed.begin(), passed.end());
+    }
+    return out;
+}
+
 }  // namespace
 
 Result run_vector(Reader& reader, const Query& query) {
+    return run_vector(reader, query, std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
+}
+
+Result run_vector(Reader& reader, const Query& query, unsigned threads) {
     const Plan plan = make_plan(reader, query);
     Result result;
     result.names = plan.names;
@@ -276,36 +305,46 @@ Result run_vector(Reader& reader, const Query& query) {
     const std::uint64_t wanted = plan.order.empty() ? limit : UINT64_MAX;   // sorting needs every row
 
     const auto& columns = reader.meta().columns;
-    const std::size_t chunks = columns.empty() ? 0 : columns[0].chunks.size();
-    std::vector<Column> data;
-    Selection batch;
-    for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
-        if (!plan.grouped && result.rows.size() >= wanted) break;   // do not read chunks past the limit
-        const std::size_t rows = columns[0].chunks[chunk].rows;
-        data.clear();
-        for (int c : plan.columns) {
-            data.push_back(reader.read_chunk(c, chunk));
-            if (data.back().size() != rows) throw Error("corrupt file: columns have different chunk sizes");
-        }
-        for (std::size_t begin = 0; begin < rows; begin += kBatch) {
-            batch.resize(std::min(kBatch, rows - begin));
-            std::iota(batch.begin(), batch.end(), static_cast<std::uint32_t>(begin));
-            Selection filtered;
-            if (plan.where) filtered = apply(*plan.where, data, batch);
-            const Selection& sel = plan.where ? filtered : batch;
+    std::vector<std::size_t> chunks;
+    for (std::size_t c = 0; !columns.empty() && c < columns[0].chunks.size(); ++c)
+        if (chunk_may_match(plan, reader.meta(), c)) chunks.push_back(c);
 
+    // Threads decode and filter a window of chunks; the results are then consumed here in file order, so the answer
+    // does not depend on the thread count. A plain LIMIT may stop early, so it does not read ahead.
+    const bool stops_early = !plan.grouped && wanted != UINT64_MAX;
+    const std::size_t window = stops_early ? 1 : std::max(1u, threads);
+
+    Selection sel;
+    const auto consume = [&](const Loaded& chunk) {
+        for (std::size_t begin = 0; begin < chunk.selected.size(); begin += kBatch) {
+            const auto first = chunk.selected.begin() + static_cast<std::ptrdiff_t>(begin);
+            sel.assign(first, first + static_cast<std::ptrdiff_t>(std::min(kBatch, chunk.selected.size() - begin)));
             if (by_key) {
-                if (!sel.empty()) groups.add(data, sel);
+                groups.add(chunk.data, sel);
             } else if (plan.grouped) {
-                for (auto& a : aggs) a.add(data, sel);
+                for (auto& a : aggs) a.add(chunk.data, sel);
             } else {
                 for (std::size_t k = 0; k < sel.size() && result.rows.size() < wanted; ++k) {
                     auto& out = result.rows.emplace_back();
                     out.reserve(plan.output.size());
-                    for (const std::size_t s : plan.output) out.push_back(value_at(data[s], sel[k]));
+                    for (const std::size_t s : plan.output) out.push_back(value_at(chunk.data[s], sel[k]));
+                    trim_rows(plan, limit, result.rows);
                 }
             }
         }
+    };
+
+    for (std::size_t start = 0; start < chunks.size(); start += window) {
+        if (!plan.grouped && result.rows.size() >= wanted) break;   // do not read chunks past the limit
+        const std::size_t end = std::min(chunks.size(), start + window);
+        if (end - start == 1) {
+            consume(load_chunk(reader, plan, chunks[start]));
+            continue;
+        }
+        std::vector<std::future<Loaded>> loading;
+        for (std::size_t i = start; i < end; ++i)
+            loading.push_back(std::async(std::launch::async, load_chunk, std::ref(reader), std::cref(plan), chunks[i]));
+        for (auto& chunk : loading) consume(chunk.get());
     }
 
     if (by_key) {

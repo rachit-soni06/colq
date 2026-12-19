@@ -114,12 +114,16 @@ struct Operator {
 // Reads only the columns in `columns`, one chunk of each at a time.
 class Scan : public Operator {
 public:
-    Scan(Reader& reader, std::vector<int> columns) : reader_(reader), columns_(std::move(columns)) {}
+    Scan(Reader& reader, const Plan& plan) : reader_(reader), plan_(plan), columns_(plan.columns) {}
 
     bool next(Row& row) override {
         while (pos_ == rows_) {
             const auto& all = reader_.meta().columns;
             if (all.empty() || chunk_ == all[0].chunks.size()) return false;
+            if (!chunk_may_match(plan_, reader_.meta(), chunk_)) {
+                ++chunk_;
+                continue;
+            }
             rows_ = all[0].chunks[chunk_].rows;
             data_.clear();
             for (int c : columns_) {
@@ -144,6 +148,7 @@ public:
 
 private:
     Reader& reader_;
+    const Plan& plan_;
     std::vector<int> columns_;
     std::vector<Column> data_;
     std::size_t chunk_ = 0, pos_ = 0, rows_ = 0;
@@ -264,7 +269,7 @@ Result run_row(Reader& reader, const Query& query) {
     const std::uint64_t limit = query.limit.value_or(UINT64_MAX);
     if (limit == 0) return result;
 
-    std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, bound.columns);
+    std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, bound);
     if (bound.where) plan = std::make_unique<Filter>(std::move(plan), build(*bound.where));
 
     if (bound.grouped) {
@@ -282,6 +287,7 @@ Result run_row(Reader& reader, const Query& query) {
             auto& out = result.rows.emplace_back();
             out.reserve(row.size());
             for (const auto& c : row) out.push_back(to_value(c));
+            trim_rows(bound, limit, result.rows);
         }
     }
     finish_rows(bound, limit, result.rows);

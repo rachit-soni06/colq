@@ -139,19 +139,67 @@ bool value_less(const Value& a, const Value& b) {
 
 void append_raw(std::string& key, const void* p, std::size_t n) { key.append(static_cast<const char*>(p), n); }
 
+void sort_rows(const Plan& plan, std::vector<std::vector<Value>>& rows) {
+    std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
+        for (const auto& [column, descending] : plan.order) {
+            const Value &x = a[column], &y = b[column];
+            if (value_less(x, y)) return !descending;
+            if (value_less(y, x)) return descending;
+        }
+        return false;
+    });
+}
+
+// Whether some value in [min, max] could satisfy `value op literal`, given how min and max compare with the literal.
+bool range_may_match(CmpOp op, std::partial_ordering min, std::partial_ordering max) {
+    switch (op) {
+        case CmpOp::Eq: return !(min > 0) && !(max < 0);
+        case CmpOp::Ne: return !(min == 0 && max == 0);
+        case CmpOp::Lt: return min < 0;
+        case CmpOp::Le: return min <= 0;
+        case CmpOp::Gt: return max > 0;
+        case CmpOp::Ge: return max >= 0;
+    }
+    return true;
+}
+
+bool may_match(const BoundPredicate& p, const Plan& plan, const FileMeta& meta, std::size_t chunk) {
+    const auto child = [&](const BoundPredicate& c) { return may_match(c, plan, meta, chunk); };
+    switch (p.kind) {
+        case Predicate::Kind::And: return std::all_of(p.children.begin(), p.children.end(), child);
+        case Predicate::Kind::Or: return std::any_of(p.children.begin(), p.children.end(), child);
+        case Predicate::Kind::Not: return true;   // the bounds cannot prove that every row matches the child
+        case Predicate::Kind::Compare: break;
+    }
+    const ColumnMeta& column = meta.columns[static_cast<std::size_t>(plan.columns[p.slot])];
+    if (column.type == Type::String || chunk >= column.chunks.size()) return true;
+    const ChunkMeta& ch = column.chunks[chunk];
+    const auto against = [&](std::int64_t i, double d) -> std::partial_ordering {
+        if (const auto* lit = std::get_if<std::int64_t>(&p.literal)) {
+            if (column.type == Type::Int64) return i <=> *lit;
+            return 0 <=> compare_int_double(*lit, d);
+        }
+        const double lit = std::get<double>(p.literal);
+        if (column.type == Type::Int64) return compare_int_double(i, lit);
+        return d <=> lit;
+    };
+    return range_may_match(p.op, against(ch.min_i, ch.min_d), against(ch.max_i, ch.max_d));
+}
+
 }  // namespace
 
+bool chunk_may_match(const Plan& plan, const FileMeta& meta, std::size_t chunk) {
+    return !plan.where || may_match(*plan.where, plan, meta, chunk);
+}
+
+void trim_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows) {
+    if (plan.order.empty() || rows.size() < 8192 || rows.size() / 2 < limit) return;
+    sort_rows(plan, rows);   // stable, so among equal rows the earlier ones are the ones kept
+    rows.resize(static_cast<std::size_t>(limit));
+}
+
 void finish_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows) {
-    if (!plan.order.empty()) {
-        std::stable_sort(rows.begin(), rows.end(), [&](const auto& a, const auto& b) {
-            for (const auto& [column, descending] : plan.order) {
-                const Value &x = a[column], &y = b[column];
-                if (value_less(x, y)) return !descending;
-                if (value_less(y, x)) return descending;
-            }
-            return false;
-        });
-    }
+    if (!plan.order.empty()) sort_rows(plan, rows);
     if (rows.size() > limit) rows.resize(static_cast<std::size_t>(limit));
     for (auto& row : rows) row.resize(plan.names.size());
 }

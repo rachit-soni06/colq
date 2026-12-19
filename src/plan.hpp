@@ -42,6 +42,13 @@ struct Plan {
 
 Plan make_plan(const Reader& reader, const Query& query);
 
+// False only if the zone maps prove that no row of this chunk passes the filter.
+bool chunk_may_match(const Plan& plan, const FileMeta& meta, std::size_t chunk);
+
+// For ORDER BY with a small LIMIT: now and then throw away rows that can no longer make the result, so that memory
+// stays proportional to the limit. Call after appending a row.
+void trim_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows);
+
 // ORDER BY, then LIMIT, then drop the columns that were only there for sorting.
 void finish_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows);
 

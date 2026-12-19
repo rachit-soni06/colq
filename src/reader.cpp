@@ -47,11 +47,14 @@ Column Reader::read_chunk(int column, std::size_t chunk) {
     const ChunkMeta& ch = cm.chunks[chunk];
 
     std::string payload(ch.bytes, '\0');
-    in_.clear();
-    in_.seekg(static_cast<std::streamoff>(ch.offset));
-    in_.read(payload.data(), static_cast<std::streamsize>(payload.size()));
-    if (!in_) throw Error("cannot read chunk of column '" + cm.name + "'");
-    bytes_read_ += ch.bytes;
+    {
+        const std::lock_guard lock(file_);
+        in_.clear();
+        in_.seekg(static_cast<std::streamoff>(ch.offset));
+        in_.read(payload.data(), static_cast<std::streamsize>(payload.size()));
+        if (!in_) throw Error("cannot read chunk of column '" + cm.name + "'");
+        bytes_read_ += ch.bytes;
+    }
     if (checksum64(payload.data(), payload.size()) != ch.checksum)
         throw Error("checksum mismatch in column '" + cm.name + "' (corrupt file)");
 

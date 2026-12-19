@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <fstream>
+#include <mutex>
 #include <string>
 
 #include "colq/format.hpp"
@@ -22,13 +23,14 @@ public:
     const FileMeta& meta() const { return meta_; }
     int find(const std::string& name) const;
 
-    Column read_chunk(int column, std::size_t chunk);   // checks the checksum
+    Column read_chunk(int column, std::size_t chunk);   // checks the checksum; safe to call from several threads
     Column read_column(int column);                      // all chunks of one column, concatenated
 
     // How many bytes of chunk data were actually read from disk: shows what a column-only read saves.
     std::uint64_t bytes_read() const { return bytes_read_; }
 
 private:
+    std::mutex file_;   // guards in_ and bytes_read_
     std::ifstream in_;
     FileMeta meta_;
     std::uint64_t bytes_read_ = 0;

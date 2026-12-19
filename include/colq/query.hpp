@@ -83,5 +83,7 @@ Result run_row(Reader& reader, const Query& query);
 
 // Execute in batches with typed loops. Same results and errors as run_row.
 Result run_vector(Reader& reader, const Query& query);
+// The same, decoding and filtering up to `threads` chunks at a time (the default is one per core, at most 8).
+Result run_vector(Reader& reader, const Query& query, unsigned threads);
 
 }  // namespace colq

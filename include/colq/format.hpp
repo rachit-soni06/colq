@@ -3,14 +3,18 @@
 //
 //   [chunk bytes ...]            column chunks, written column by column
 //   [footer]                     schema + where every chunk lives + min/max per chunk
-//   [trailer, 24 bytes]          u64 footer_offset | u64 footer_checksum | 8-byte magic "COLQ0001"
+//   [trailer, 24 bytes]          u64 footer_offset | u64 footer_checksum | 8-byte magic "COLQ0002"
 //
 // A reader looks at the trailer first, loads the footer, then reads only the chunks of the columns a query
 // needs. That is the whole point of a columnar file: a query on 2 of 20 columns touches ~10% of the bytes.
 //
-// Chunk payload (step 1 stores values plainly; compression arrives in a later step):
-//   Int64 / Double : rows * 8 bytes
-//   String         : rows * u32 lengths, then all string bytes back to back
+// Chunk payload: one byte naming the encoding, then
+//   int64  plain      : rows * 8 bytes
+//          packed     : i64 minimum | u8 width (0,1,2,4) | rows * width bytes of (value - minimum)
+//   double plain      : rows * 8 bytes
+//   string plain      : rows * u32 lengths, then all string bytes back to back
+//          dictionary : u32 n | n * u32 lengths | their bytes | u8 width (1,2,4) | rows * width-byte indexes
+// The writer picks whichever is smaller.
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,8 +23,8 @@
 
 namespace colq {
 
-inline constexpr char kMagic[9] = "COLQ0001";
-inline constexpr std::uint32_t kVersion = 1;
+inline constexpr char kMagic[9] = "COLQ0002";
+inline constexpr std::uint32_t kVersion = 2;
 inline constexpr std::uint32_t kDefaultChunkRows = 65536;
 inline constexpr std::size_t kTrailerBytes = 24;
 
@@ -30,6 +34,7 @@ struct ChunkMeta {
     std::uint32_t rows = 0;
     std::uint64_t checksum = 0;
     // "Zone map": lets a query skip a whole chunk when its filter cannot match. Unused for strings.
+    // A double chunk containing NaN is recorded as -inf..inf.
     std::int64_t min_i = 0, max_i = 0;
     double min_d = 0, max_d = 0;
 };
@@ -46,7 +51,7 @@ struct FileMeta {
     std::vector<ColumnMeta> columns;
 };
 
-std::uint64_t checksum64(const char* data, std::size_t n);  // FNV-1a
+std::uint64_t checksum64(const char* data, std::size_t n);  // XXH64, seed 0
 
 // Encode rows [begin, end) of a column into a chunk payload and fill in its zone map.
 std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, ChunkMeta& meta);

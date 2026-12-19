@@ -20,6 +20,8 @@ add_library(colq_lib
   src/row_engine.cpp
   src/vector_engine.cpp)
 target_include_directories(colq_lib PUBLIC include)
+find_package(Threads REQUIRED)
+target_link_libraries(colq_lib PUBLIC Threads::Threads)
 target_compile_options(colq_lib PUBLIC -Wall -Wextra -Wpedantic)
 if(COLQ_SANITIZE)
   target_compile_options(colq_lib PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)

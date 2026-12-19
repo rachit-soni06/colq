@@ -41,6 +41,10 @@ Result run(const File& f, const Query& q) {
     CHECK(row.names == vec.names);
     CHECK(row.rows == vec.rows);
     CHECK(r.bytes_read() == v.bytes_read());
+    for (unsigned threads : {1u, 3u}) {
+        Reader again(f.path);
+        CHECK(run_vector(again, q, threads).rows == vec.rows);
+    }
     return row;
 }
 
@@ -87,7 +91,9 @@ TEST(query_reads_only_the_columns_it_needs) {
     q.where = Predicate::compare("runs", CmpOp::Ge, I(0));
     Reader r(f.path);
     run_row(r, q);
-    CHECK(r.bytes_read() == 5 * 8);                              // `runs` once, though it is used twice
+    std::uint64_t runs_bytes = 0;
+    for (const auto& chunk : r.meta().columns[1].chunks) runs_bytes += chunk.bytes;
+    CHECK(r.bytes_read() == runs_bytes);                         // `runs` once, though it is used twice
     Query count;
     count.aggregates = {{AggFn::Count, ""}};
     Reader r2(f.path);
@@ -229,4 +235,39 @@ TEST(query_avg_of_huge_integers_is_exact) {
     File f("avg.colq", Table{{ints("g", {1, 1, 1}), ints("x", {max, 3, -max})}}, 2);
     CHECK(run(f, parse_sql("SELECT avg(x) FROM t")).rows == (Rows{{D(1.0)}}));
     CHECK(run(f, parse_sql("SELECT avg(x) FROM t GROUP BY g")).rows == (Rows{{D(1.0)}}));
+}
+
+TEST(query_skips_chunks_that_cannot_match) {
+    std::vector<std::int64_t> id;
+    std::vector<double> d;
+    for (int i = 0; i < 100; ++i) { id.push_back(i); d.push_back(i + 0.5); }
+    d[5] = std::nan("");                                         // its chunk must never be skipped for !=
+    File f("skip.colq", Table{{ints("id", id), doubles("d", d)}}, 10);
+    // every chunk of a column has the same size here, so bytes read tells us how many chunks were read
+    const auto chunks_read = [&](const std::string& where, std::size_t column) {
+        const Query q = parse_sql("SELECT count(*) FROM t WHERE " + where);
+        run(f, q);
+        Reader r(f.path);
+        run_row(r, q);
+        return r.bytes_read() / r.meta().columns[column].chunks[0].bytes;
+    };
+    CHECK(chunks_read("id = 42", 0) == 1);
+    CHECK(chunks_read("id < 10", 0) == 1);
+    CHECK(chunks_read("id <= 10", 0) == 2);
+    CHECK(chunks_read("id > 89.5", 0) == 1);
+    CHECK(chunks_read("id >= 1000", 0) == 0);
+    CHECK(chunks_read("id < 5 OR id > 95", 0) == 2);
+    CHECK(chunks_read("id > 20 AND id < 29", 0) == 1);
+    CHECK(chunks_read("NOT id = 42", 0) == 10);                  // nothing can be proved through NOT
+    CHECK(chunks_read("d > 95", 1) == 2);                        // the NaN chunk is recorded as unbounded
+    CHECK(run(f, parse_sql("SELECT count(*) FROM t WHERE d <> 5")).rows == (Rows{{I(100)}}));
+}
+
+TEST(query_order_by_with_limit_on_many_rows) {                   // enough rows to trigger trimming
+    std::vector<std::int64_t> id, key;
+    for (int i = 0; i < 30000; ++i) { id.push_back(i); key.push_back((i * 7919) % 100); }
+    File f("topn.colq", Table{{ints("id", id), ints("k", key)}}, 4096);
+    Result all = run(f, parse_sql("SELECT id, k FROM t ORDER BY k DESC"));
+    all.rows.resize(25);                                         // ties keep file order
+    CHECK(run(f, parse_sql("SELECT id, k FROM t ORDER BY k DESC LIMIT 25")).rows == all.rows);
 }
