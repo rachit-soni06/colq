@@ -64,4 +64,7 @@ std::partial_ordering compare_int_double(std::int64_t a, double b);
 // integer overflow in SUM.
 Result run_row(Reader& reader, const Query& query);
 
+// Execute in batches with typed loops. Same results and errors as run_row.
+Result run_vector(Reader& reader, const Query& query);
+
 }  // namespace colq

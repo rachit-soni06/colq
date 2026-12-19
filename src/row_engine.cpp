@@ -1,11 +1,10 @@
 // Row-at-a-time ("Volcano") execution: each operator pulls one row from its child through a virtual call, and every
 // value in the row is a tagged variant. Simple and general; the per-row overhead is what vectorisation removes.
-#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string_view>
 
-#include "colq/query.hpp"
+#include "plan.hpp"
 
 namespace colq {
 
@@ -88,46 +87,20 @@ struct NotTest : Test {
     bool matches(const Row& row) const override { return !child->matches(row); }
 };
 
-// --- which columns the query touches -------------------------------------------------------------------------------
-
-struct Binder {
-    const Reader& reader;
-    std::vector<int> columns;   // file column index for each row slot
-
-    std::size_t slot(const std::string& name) {
-        const int c = reader.find(name);
-        if (c < 0) throw Error("no such column: " + name);
-        const auto it = std::find(columns.begin(), columns.end(), c);
-        if (it != columns.end()) return static_cast<std::size_t>(it - columns.begin());
-        columns.push_back(c);
-        return columns.size() - 1;
-    }
-
-    Type type(std::size_t s) const { return reader.meta().columns[static_cast<std::size_t>(columns[s])].type; }
-
-    std::unique_ptr<Test> bind(const Predicate& p) {
-        switch (p.kind) {
-            case Predicate::Kind::Compare: {
-                const std::size_t s = slot(p.column);
-                if (std::holds_alternative<std::monostate>(p.literal)) throw Error("cannot compare with NULL");
-                if ((type(s) == Type::String) != std::holds_alternative<std::string>(p.literal))
-                    throw Error("type mismatch comparing column '" + p.column + "'");
-                return std::make_unique<CompareTest>(s, p.op, p.literal);
-            }
-            case Predicate::Kind::And:
-            case Predicate::Kind::Or: {
-                if (p.children.empty()) throw Error("AND/OR needs at least one condition");
-                auto t = std::make_unique<AndOrTest>(p.kind == Predicate::Kind::And);
-                for (const auto& c : p.children) t->children.push_back(bind(c));
-                return t;
-            }
-            case Predicate::Kind::Not:
-                if (p.children.size() != 1) throw Error("NOT needs exactly one condition");
-                return std::make_unique<NotTest>(bind(p.children[0]));
+// Turn the bound predicate into a tree of virtual Test objects.
+std::unique_ptr<Test> build(const BoundPredicate& p) {
+    switch (p.kind) {
+        case Predicate::Kind::Compare: return std::make_unique<CompareTest>(p.slot, p.op, p.literal);
+        case Predicate::Kind::And:
+        case Predicate::Kind::Or: {
+            auto t = std::make_unique<AndOrTest>(p.kind == Predicate::Kind::And);
+            for (const auto& c : p.children) t->children.push_back(build(c));
+            return t;
         }
-        throw Error("unknown predicate");
+        case Predicate::Kind::Not: return std::make_unique<NotTest>(build(p.children[0]));
     }
-};
+    throw Error("unknown predicate");
+}
 
 // --- operators ------------------------------------------------------------------------------------------------------
 
@@ -240,53 +213,18 @@ struct AggState {
     }
 };
 
-const char* fn_name(AggFn f) {
-    switch (f) {
-        case AggFn::Count: return "count";
-        case AggFn::Sum: return "sum";
-        case AggFn::Min: return "min";
-        case AggFn::Max: return "max";
-        case AggFn::Avg: return "avg";
-    }
-    return "?";
-}
-
 }  // namespace
 
 Result run_row(Reader& reader, const Query& query) {
-    if (!query.select.empty() && !query.aggregates.empty())
-        throw Error("cannot mix plain columns and aggregates without GROUP BY");
-
-    Binder binder{reader, {}};
-    std::unique_ptr<Test> test;
-    if (query.where) test = binder.bind(*query.where);
-
+    const Plan bound = make_plan(reader, query);
     Result result;
-    std::vector<std::size_t> output;
-    std::vector<AggState> aggs;
-    if (!query.aggregates.empty()) {
-        for (const auto& a : query.aggregates) {
-            AggState s{a.fn, {}, Type::Int64, 0, 0, 0, {}};
-            if (!a.column.empty()) {
-                s.slot = binder.slot(a.column);
-                s.type = binder.type(*s.slot);
-                if (s.type == Type::String && (a.fn == AggFn::Sum || a.fn == AggFn::Avg))
-                    throw Error(std::string(fn_name(a.fn)) + " needs a numeric column: " + a.column);
-            } else if (a.fn != AggFn::Count) {
-                throw Error(std::string(fn_name(a.fn)) + " needs a column");
-            }
-            result.names.push_back(std::string(fn_name(a.fn)) + "(" + (a.column.empty() ? "*" : a.column) + ")");
-            aggs.push_back(std::move(s));
-        }
-    } else {
-        result.names = query.select;
-        if (result.names.empty())
-            for (const auto& c : reader.meta().columns) result.names.push_back(c.name);
-        for (const auto& name : result.names) output.push_back(binder.slot(name));
-    }
+    result.names = bound.names;
 
-    std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, binder.columns);
-    if (test) plan = std::make_unique<Filter>(std::move(plan), std::move(test));
+    std::vector<AggState> aggs;
+    for (const auto& a : bound.aggregates) aggs.push_back({a.fn, a.slot, a.type, 0, 0, 0, {}});
+
+    std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, bound.columns);
+    if (bound.where) plan = std::make_unique<Filter>(std::move(plan), build(*bound.where));
 
     const std::uint64_t limit = query.limit.value_or(UINT64_MAX);
     Row row;
@@ -297,7 +235,7 @@ Result run_row(Reader& reader, const Query& query) {
         result.rows.emplace_back();
         for (const auto& a : aggs) result.rows.back().push_back(a.result());
     } else {
-        plan = std::make_unique<Project>(std::move(plan), std::move(output));
+        plan = std::make_unique<Project>(std::move(plan), bound.output);
         while (result.rows.size() < limit && plan->next(row)) {
             auto& out = result.rows.emplace_back();
             out.reserve(row.size());

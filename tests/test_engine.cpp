@@ -33,9 +33,15 @@ Value D(double v) { return v; }
 Value S(const char* v) { return std::string(v); }
 const Value Null{};
 
+// Runs on both engines, checks that they agree on the rows and the bytes read, and returns the answer.
 Result run(const File& f, const Query& q) {
-    Reader r(f.path);
-    return run_row(r, q);
+    Reader r(f.path), v(f.path);
+    Result row = run_row(r, q);
+    const Result vec = run_vector(v, q);
+    CHECK(row.names == vec.names);
+    CHECK(row.rows == vec.rows);
+    CHECK(r.bytes_read() == v.bytes_read());
+    return row;
 }
 
 }  // namespace
@@ -131,6 +137,8 @@ TEST(query_errors) {
     Query q;
     q.aggregates = {{AggFn::Sum, "x"}};
     CHECK_THROWS(run(big, q));
+    Reader r(big.path);
+    CHECK_THROWS(run_vector(r, q));
 }
 
 // Random data and thresholds, checked against a few lines of plain C++, across several chunk sizes.
@@ -151,6 +159,21 @@ TEST(query_matches_brute_force_on_random_data) {
             q.aggregates = {{AggFn::Count, ""}, {AggFn::Sum, "b"}};
             q.where = Predicate::all_of({Predicate::compare("a", CmpOp::Gt, I(x)), Predicate::compare("b", CmpOp::Le, I(y))});
             CHECK(run(f, q).rows == (Rows{{I(count), count ? I(sum) : Null}}));
+        }
+    }
+}
+
+TEST(query_engines_treat_nan_alike) {                            // not covered by the SQLite comparison
+    const double nan = std::nan("");
+    File f("nan.colq", Table{{doubles("d", {1.0, nan, 3.0}), ints("n", {1, 2, 3})}}, 2);
+    for (CmpOp op : {CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge}) {
+        for (const Value& literal : {I(1), D(1.0), D(nan)}) {
+            for (const char* column : {"d", "n"}) {
+                Query q;
+                q.select = {"n"};
+                q.where = Predicate::compare(column, op, literal);
+                run(f, q);
+            }
         }
     }
 }

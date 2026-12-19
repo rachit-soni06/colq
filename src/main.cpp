@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -20,7 +21,8 @@ void usage() {
                  "      --select a,b          columns to print (default: all)\n"
                  "      --agg count,sum:x     aggregates: count, count:x, sum:x, min:x, max:x, avg:x\n"
                  "      --where x gt 5        eq ne lt le gt ge; repeat to AND conditions\n"
-                 "      --limit n             at most n result rows\n";
+                 "      --limit n             at most n result rows\n"
+                 "      --engine row|vector   how to execute (default: vector)\n";
 }
 
 std::string csv_field(const std::string& s) {
@@ -123,6 +125,7 @@ Predicate condition(const Reader& r, const std::string& column, const std::strin
 int cmd_query(const std::string& path, const std::vector<std::string>& args) {
     Reader r(path);
     Query q;
+    auto engine = run_vector;
     std::vector<Predicate> where;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& opt = args[i];
@@ -149,20 +152,26 @@ int cmd_query(const std::string& path, const std::vector<std::string>& args) {
             std::uint64_t n;
             if (!parse_all(value(), n)) throw Error("--limit needs a whole number");
             q.limit = n;
+        } else if (opt == "--engine") {
+            const std::string& name = value();
+            if (name != "row" && name != "vector") throw Error("--engine must be row or vector");
+            engine = name == "row" ? run_row : run_vector;
         } else {
             throw Error("unknown option: " + opt);
         }
     }
     if (!where.empty()) q.where = Predicate::all_of(std::move(where));
 
-    const Result res = run_row(r, q);
+    const auto start = std::chrono::steady_clock::now();
+    const Result res = engine(r, q);
+    const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
     for (std::size_t c = 0; c < res.names.size(); ++c) std::cout << (c ? "," : "") << csv_field(res.names[c]);
     std::cout << '\n';
     for (const auto& row : res.rows) {
         for (std::size_t c = 0; c < row.size(); ++c) std::cout << (c ? "," : "") << text(row[c]);
         std::cout << '\n';
     }
-    std::cerr << res.rows.size() << " row(s), " << r.bytes_read() << " bytes of column data read\n";
+    std::cerr << res.rows.size() << " row(s), " << r.bytes_read() << " bytes of column data read, " << took.count() << " ms\n";
     return 0;
 }
 

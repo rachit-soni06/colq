@@ -15,7 +15,9 @@ add_library(colq_lib
   src/writer.cpp
   src/reader.cpp
   src/csv.cpp
-  src/row_engine.cpp)
+  src/plan.cpp
+  src/row_engine.cpp
+  src/vector_engine.cpp)
 target_include_directories(colq_lib PUBLIC include)
 target_compile_options(colq_lib PUBLIC -Wall -Wextra -Wpedantic)
 if(COLQ_SANITIZE)
@@ -27,6 +29,16 @@ add_executable(colq src/main.cpp)
 target_link_libraries(colq PRIVATE colq_lib)
 
 enable_testing()
-add_executable(colq_tests tests/test_main.cpp tests/test_engine.cpp)
+add_executable(colq_tests tests/test_main.cpp tests/test_engine.cpp tests/test_runner.cpp)
 target_link_libraries(colq_tests PRIVATE colq_lib)
 add_test(NAME colq_tests COMMAND colq_tests)
+
+# Differential test against SQLite, built when the SQLite development files are installed.
+find_package(SQLite3)
+if(SQLite3_FOUND)
+  add_executable(colq_diff tests/test_differential.cpp tests/test_runner.cpp)
+  target_link_libraries(colq_diff PRIVATE colq_lib SQLite::SQLite3)
+  add_test(NAME colq_differential COMMAND colq_diff)
+else()
+  message(WARNING "SQLite3 not found: the differential test will not be built")
+endif()
