@@ -177,3 +177,56 @@ TEST(query_engines_treat_nan_alike) {                            // not covered 
         }
     }
 }
+
+TEST(query_group_by_and_order_by) {
+    File f("group.colq", scores(), 2);
+    Query q = parse_sql("SELECT team, count(*), sum(runs) AS total FROM t GROUP BY team");
+    Result r = run(f, q);                                        // groups in order of first appearance
+    CHECK(r.names == (std::vector<std::string>{"team", "count(*)", "total"}));
+    CHECK(r.rows == (Rows{{S("IND"), I(2), I(275)}, {S("AUS"), I(2), I(300)}, {S("ENG"), I(1), I(201)}}));
+
+    r = run(f, parse_sql("select team from t group by team order by sum(runs) desc limit 2;"));
+    CHECK(r.names == (std::vector<std::string>{"team"}));       // the sort column is not part of the result
+    CHECK(r.rows == (Rows{{S("AUS")}, {S("IND")}}));
+    r = run(f, parse_sql("SELECT max(rate) AS best, team FROM t GROUP BY team ORDER BY best"));
+    CHECK(r.rows == (Rows{{D(8.0), S("AUS")}, {D(9.0), S("IND")}, {D(10.5), S("ENG")}}));
+    r = run(f, parse_sql("SELECT team, runs FROM t ORDER BY runs DESC, team LIMIT 3"));
+    CHECK(r.rows == (Rows{{S("ENG"), I(201)}, {S("IND"), I(180)}, {S("AUS"), I(150)}}));
+    r = run(f, parse_sql("SELECT team FROM t ORDER BY rate"));   // sorted by a column that is not selected
+    CHECK(r.rows.front() == (std::vector<Value>{S("IND")}) && r.rows.back() == (std::vector<Value>{S("ENG")}));
+
+    CHECK(run(f, parse_sql("SELECT team, count(*) FROM t WHERE runs > 999 GROUP BY team")).rows.empty());
+    CHECK(run(f, parse_sql("SELECT count(*) FROM t GROUP BY team, runs, rate")).rows.size() == 5);
+    CHECK_THROWS(run(f, parse_sql("SELECT runs, count(*) FROM t GROUP BY team")));
+    CHECK_THROWS(run(f, parse_sql("SELECT team FROM t ORDER BY count(*)")));
+    CHECK_THROWS(run(f, parse_sql("SELECT team, count(*) FROM t")));
+}
+
+TEST(sql_conditions_and_literals) {
+    File f("sql.colq", scores(), 2);
+    const auto count = [&](const std::string& where) {
+        return std::get<std::int64_t>(run(f, parse_sql("SELECT count(*) FROM t WHERE " + where)).rows[0][0]);
+    };
+    CHECK(count("team = 'IND' OR team = 'ENG' AND runs < 100") == 2);       // AND binds tighter than OR
+    CHECK(count("(team = 'IND' OR team = 'ENG') AND runs < 100") == 1);
+    CHECK(count("NOT team = 'IND' AND runs >= 150") == 3);                  // and NOT tighter than AND
+    CHECK(count("runs > -5 and rate <= 7.5e0 and \"team\" <> 'x''y'") == 2);
+    CHECK(count("runs != 150") == 3 && count("runs == 150") == 2);
+}
+
+TEST(sql_rejects_bad_input) {
+    for (const char* bad : {"", "SELECT", "SELECT a", "SELECT a FROM", "SELECT a, FROM t", "SELECT a FROM t WHERE",
+                            "SELECT a FROM t WHERE a", "SELECT a FROM t WHERE a = b", "SELECT a FROM t WHERE (a = 1",
+                            "SELECT a FROM t WHERE a = 'x", "SELECT a FROM t LIMIT -1", "SELECT a FROM t LIMIT 1.5",
+                            "SELECT a FROM t extra", "SELECT med(a) FROM t", "SELECT sum(*) FROM t",
+                            "SELECT * FROM t GROUP BY a", "SELECT a FROM t WHERE a = 1e", "DELETE FROM t", "SELECT a@ FROM t"})
+        CHECK_THROWS(parse_sql(bad));
+    CHECK_THROWS(parse_sql("SELECT a FROM t WHERE " + std::string(100000, '(') + "a = 1"));
+}
+
+TEST(query_avg_of_huge_integers_is_exact) {
+    const auto max = std::numeric_limits<std::int64_t>::max();
+    File f("avg.colq", Table{{ints("g", {1, 1, 1}), ints("x", {max, 3, -max})}}, 2);
+    CHECK(run(f, parse_sql("SELECT avg(x) FROM t")).rows == (Rows{{D(1.0)}}));
+    CHECK(run(f, parse_sql("SELECT avg(x) FROM t GROUP BY g")).rows == (Rows{{D(1.0)}}));
+}

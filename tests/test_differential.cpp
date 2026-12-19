@@ -213,6 +213,93 @@ std::optional<Rows> run_engine(Result (*engine)(Reader&, const Query&), const st
     }
 }
 
+// The same kind of random query as text, so that it also goes through colq's SQL parser.
+std::string literal_text(const Value& v) {
+    if (auto* n = std::get_if<std::int64_t>(&v)) return std::to_string(*n);
+    if (auto* d = std::get_if<double>(&v)) {
+        char b[64];
+        std::snprintf(b, sizeof b, "%.17g", *d);
+        return b;
+    }
+    std::string q = "'";
+    for (char c : std::get<std::string>(v)) q += c == '\'' ? std::string("''") : std::string(1, c);
+    return q + "'";
+}
+
+// Whether two results hold the same rows in any order. Sorting both first is not enough, because sums that differ in
+// the last bits can sort differently.
+bool same_in_any_order(const Rows& a, Rows b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        std::size_t j = i;
+        while (j < b.size() && !same({a[i]}, {b[j]})) ++j;
+        if (j == b.size()) return false;
+        std::swap(b[i], b[j]);
+    }
+    return true;
+}
+
+struct SqlQuery {
+    std::string sql;
+    bool ordered = false;
+};
+
+SqlQuery random_sql(Random& r) {
+    std::string where;
+    if (r.in(0, 2)) {
+        std::vector<Value> params;
+        std::string text;
+        random_predicate(r, 0, text, params);
+        std::size_t p = 0;
+        where = " WHERE ";
+        for (char c : text) where += c == '?' ? literal_text(params[p++]) : std::string(1, c);
+    }
+
+    SqlQuery q;
+    std::vector<std::string> keys, list, order;
+    const bool grouped = r.in(0, 3) != 0;
+    if (grouped) {
+        const int nkeys = r.in(1, 3), first = r.in(0, 3);
+        for (int k = 0; k < nkeys; ++k) keys.push_back(column_names[(first + k) % 4]);
+        for (const auto& k : keys)
+            if (r.in(0, 2)) list.push_back(k);
+        static const char* fns[] = {"count", "sum", "min", "max", "avg"};
+        for (int n = r.in(list.empty() ? 1 : 0, 3); n > 0; --n) {
+            const int fn = r.in(0, 4);
+            int column = r.in(0, 3);
+            if ((fn == 1 || fn == 4) && column == 3) column = r.in(0, 2);
+            list.push_back(std::string(fns[fn]) + "(" + (fn == 0 && r.in(0, 1) ? "*" : column_names[column]) + ")");
+        }
+    } else {
+        for (int n = r.in(1, 3); n > 0; --n) list.push_back(column_names[r.in(0, 3)]);
+    }
+    q.ordered = !grouped || r.in(0, 2) != 0;
+    if (q.ordered) {
+        const auto direction = [&] { return r.in(0, 1) ? " DESC" : " ASC"; };
+        if (grouped) {
+            if (r.in(0, 1)) order.push_back(std::string(r.in(0, 1) ? "count(*)" : "min(i)") + direction());
+            for (const auto& k : keys) order.push_back(k + direction());   // every group key: no ties left
+        } else {
+            if (r.in(0, 1)) order.push_back(std::string(column_names[r.in(0, 3)]) + direction());   // maybe unselected
+            for (const auto& c : list) order.push_back(c + direction());
+        }
+    }
+
+    const auto join = [](const std::vector<std::string>& v) {
+        std::string out;
+        for (const auto& s : v) out += (out.empty() ? "" : ", ") + s;
+        return out;
+    };
+    q.sql = "SELECT " + join(list) + " FROM t" + where;
+    if (grouped) q.sql += " GROUP BY " + join(keys);
+    if (q.ordered) {
+        q.sql += " ORDER BY " + join(order);
+        // ties between rows that differ only in an unselected sort column would make LIMIT ambiguous
+        if (r.in(0, 2) == 0) q.sql += " LIMIT " + std::to_string(r.in(0, 20));
+    }
+    return q;
+}
+
 }  // namespace
 
 TEST(engines_agree_with_sqlite_on_random_queries) {
@@ -248,5 +335,52 @@ TEST(engines_agree_with_sqlite_on_random_queries) {
         fs::remove(path, ec);
     }
     std::cout << "  " << queries << " random queries, " << overflows << " expected overflow errors\n";
+    CHECK(wrong == 0);
+}
+
+TEST(sql_group_by_and_order_by_agree_with_sqlite) {
+    int queries = 0, overflows = 0, wrong = 0;
+    const std::pair<std::size_t, std::uint32_t> shapes[] = {{0, 16},    {1, 16},      {300, 1},       {500, 7},
+                                                            {2048, 2048}, {5000, 3000}, {10000, 65536}};
+    unsigned seed = 100;
+    for (const auto& [rows, chunk] : shapes) {
+        Random r(seed++);
+        const std::string path = (fs::temp_directory_path() / "colq_differential_sql.colq").string();
+        const Table table = random_table(r, rows);
+        write_table(path, table, chunk);
+        Db db;
+        load(db, table);
+        for (int k = 0; k < 300 && wrong < 3; ++k) {
+            const SqlQuery q = random_sql(r);
+            auto expected = run_sqlite(db, q.sql, {});
+            const Query parsed = parse_sql(q.sql);
+            auto row = run_engine(run_row, path, parsed);
+            auto vec = run_engine(run_vector, path, parsed);
+            ++queries;
+            if (!expected) ++overflows;
+            if (row != vec) {   // our two engines must agree exactly, order included
+                ++wrong;
+                std::cerr << "  engines differ: rows=" << rows << " #" << k << "  " << q.sql << "\n";
+                continue;
+            }
+            // SQLite stops at LIMIT, so it can miss an overflow in a later group; colq computes every group first.
+            const auto limit_at = q.sql.find(" LIMIT ");
+            if (!row && expected && limit_at != std::string::npos && !run_sqlite(db, q.sql.substr(0, limit_at), {}))
+                continue;
+            if (!q.ordered) {   // any order is allowed: sort both to make matching quick
+                if (expected) std::sort(expected->begin(), expected->end());
+                if (row) std::sort(row->begin(), row->end());
+            }
+            const bool agree = row.has_value() == expected.has_value() &&
+                               (!row || (q.ordered ? same(*row, *expected) : same_in_any_order(*row, *expected)));
+            if (!agree) {
+                ++wrong;
+                std::cerr << "  differs from SQLite: rows=" << rows << " chunk=" << chunk << " #" << k << "  " << q.sql << "\n";
+            }
+        }
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
+    std::cout << "  " << queries << " random SQL queries, " << overflows << " expected overflow errors\n";
     CHECK(wrong == 0);
 }

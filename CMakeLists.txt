@@ -16,6 +16,7 @@ add_library(colq_lib
   src/reader.cpp
   src/csv.cpp
   src/plan.cpp
+  src/sql.cpp
   src/row_engine.cpp
   src/vector_engine.cpp)
 target_include_directories(colq_lib PUBLIC include)

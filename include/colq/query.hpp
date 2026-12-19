@@ -2,7 +2,7 @@
 // A query as plain data, independent of how it is executed, so that the row-at-a-time engine and the vectorised
 // engine can run the same Query and be compared. Follows SQLite's rules where the two overlap.
 //
-// Not supported yet: GROUP BY, ORDER BY, arithmetic, column-to-column comparisons.
+// Not supported: arithmetic, column-to-column comparisons, HAVING, DISTINCT, joins.
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -36,21 +36,38 @@ struct Predicate {
     static Predicate negate(Predicate p) { return {Kind::Not, CmpOp::Eq, {}, {}, {std::move(p)}}; }
 };
 
-enum class AggFn { Count, Sum, Min, Max, Avg };
+// None marks a plain column in the result of a grouped query (it must be one of the GROUP BY columns).
+enum class AggFn { Count, Sum, Min, Max, Avg, None };
 
 struct Aggregate {
     AggFn fn = AggFn::Count;
     std::string column;   // empty only for Count, meaning COUNT(*)
 };
 
-// With aggregates the result is a single row. Otherwise it is the selected columns of every matching row, in file
-// order; an empty `select` means all columns. `select` and `aggregates` cannot both be given.
+struct OrderKey {
+    Aggregate expr;       // what to sort by; it does not have to be part of the result
+    bool descending = false;
+};
+
+// A query is "grouped" if it has aggregates or GROUP BY. A grouped query returns one row per group (exactly one row
+// when there is no GROUP BY); its result columns are `aggregates`, or `select` if that is empty. Otherwise the result
+// is the selected columns of every matching row, and an empty `select` means all columns. `select` and `aggregates`
+// cannot both be given. Without ORDER BY, rows come out in file order and groups in order of first appearance.
 struct Query {
     std::vector<std::string> select;
     std::vector<Aggregate> aggregates;
     std::optional<Predicate> where;
     std::optional<std::uint64_t> limit;
+    std::vector<std::string> group_by = {};
+    std::vector<OrderKey> order_by = {};
+    std::vector<std::string> names = {};   // result column names; empty for the defaults
 };
+
+// The default result column name, such as "runs" or "sum(runs)".
+std::string default_name(const Aggregate& a);
+
+// Parse a SELECT statement (see src/sql.cpp for the grammar). Throws colq::Error on anything else.
+Query parse_sql(const std::string& sql);
 
 struct Result {
     std::vector<std::string> names;

@@ -17,7 +17,8 @@ void usage() {
                  "  colq import <in.csv> <out.colq>     convert a CSV file to the columnar format\n"
                  "  colq info   <file.colq>             schema, row count, chunks and size\n"
                  "  colq head   <file.colq> [n]         print the first n rows (default 10)\n"
-                 "  colq query  <file.colq> [options]   run a query\n"
+                 "  colq sql    <file.colq> \"SELECT ... FROM t ...\" [--engine row|vector]\n"
+                 "  colq query  <file.colq> [options]   run a query given as options\n"
                  "      --select a,b          columns to print (default: all)\n"
                  "      --agg count,sum:x     aggregates: count, count:x, sum:x, min:x, max:x, avg:x\n"
                  "      --where x gt 5        eq ne lt le gt ge; repeat to AND conditions\n"
@@ -122,6 +123,27 @@ Predicate condition(const Reader& r, const std::string& column, const std::strin
     return Predicate::compare(column, it->second, std::move(literal));
 }
 
+using Engine = Result (*)(Reader&, const Query&);
+
+Engine engine_named(const std::string& name) {
+    if (name != "row" && name != "vector") throw Error("--engine must be row or vector");
+    return name == "row" ? run_row : run_vector;
+}
+
+int run_and_print(Reader& r, const Query& q, Engine engine) {
+    const auto start = std::chrono::steady_clock::now();
+    const Result res = engine(r, q);
+    const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
+    for (std::size_t c = 0; c < res.names.size(); ++c) std::cout << (c ? "," : "") << csv_field(res.names[c]);
+    std::cout << '\n';
+    for (const auto& row : res.rows) {
+        for (std::size_t c = 0; c < row.size(); ++c) std::cout << (c ? "," : "") << text(row[c]);
+        std::cout << '\n';
+    }
+    std::cerr << res.rows.size() << " row(s), " << r.bytes_read() << " bytes of column data read, " << took.count() << " ms\n";
+    return 0;
+}
+
 int cmd_query(const std::string& path, const std::vector<std::string>& args) {
     Reader r(path);
     Query q;
@@ -153,26 +175,22 @@ int cmd_query(const std::string& path, const std::vector<std::string>& args) {
             if (!parse_all(value(), n)) throw Error("--limit needs a whole number");
             q.limit = n;
         } else if (opt == "--engine") {
-            const std::string& name = value();
-            if (name != "row" && name != "vector") throw Error("--engine must be row or vector");
-            engine = name == "row" ? run_row : run_vector;
+            engine = engine_named(value());
         } else {
             throw Error("unknown option: " + opt);
         }
     }
     if (!where.empty()) q.where = Predicate::all_of(std::move(where));
 
-    const auto start = std::chrono::steady_clock::now();
-    const Result res = engine(r, q);
-    const std::chrono::duration<double, std::milli> took = std::chrono::steady_clock::now() - start;
-    for (std::size_t c = 0; c < res.names.size(); ++c) std::cout << (c ? "," : "") << csv_field(res.names[c]);
-    std::cout << '\n';
-    for (const auto& row : res.rows) {
-        for (std::size_t c = 0; c < row.size(); ++c) std::cout << (c ? "," : "") << text(row[c]);
-        std::cout << '\n';
-    }
-    std::cerr << res.rows.size() << " row(s), " << r.bytes_read() << " bytes of column data read, " << took.count() << " ms\n";
-    return 0;
+    return run_and_print(r, q, engine);
+}
+
+int cmd_sql(const std::string& path, const std::string& sql, const std::vector<std::string>& args) {
+    Engine engine = run_vector;
+    if (args.size() == 2 && args[0] == "--engine") engine = engine_named(args[1]);
+    else if (!args.empty()) throw Error("unknown option: " + args[0]);
+    Reader r(path);
+    return run_and_print(r, parse_sql(sql), engine);
 }
 
 }  // namespace
@@ -183,6 +201,7 @@ int main(int argc, char** argv) {
         if (argc >= 3 && std::string(argv[1]) == "info") return cmd_info(argv[2]);
         if (argc >= 3 && std::string(argv[1]) == "head")
             return cmd_head(argv[2], argc >= 4 ? std::stoul(argv[3]) : 10);
+        if (argc >= 4 && std::string(argv[1]) == "sql") return cmd_sql(argv[2], argv[3], {argv + 4, argv + argc});
         if (argc >= 3 && std::string(argv[1]) == "query") return cmd_query(argv[2], {argv + 3, argv + argc});
         usage();
         return 2;

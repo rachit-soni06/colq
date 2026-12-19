@@ -3,6 +3,8 @@
 #include <cmath>
 #include <memory>
 #include <string_view>
+#include <type_traits>
+#include <unordered_map>
 
 #include "plan.hpp"
 
@@ -190,6 +192,7 @@ struct AggState {
     std::int64_t count = 0, isum = 0;
     double dsum = 0;
     Value best;                        // MIN / MAX so far
+    Wide wide = 0;                     // AVG of integers
 
     void add(const Row& row) {
         ++count;
@@ -197,8 +200,10 @@ struct AggState {
         const Cell& c = row[*slot];
         if (fn == AggFn::Sum && type == Type::Int64) {
             if (__builtin_add_overflow(isum, std::get<std::int64_t>(c), &isum)) throw Error("integer overflow in SUM");
+        } else if (fn == AggFn::Avg && type == Type::Int64) {
+            wide += std::get<std::int64_t>(c);
         } else if (fn == AggFn::Sum || fn == AggFn::Avg) {
-            dsum += type == Type::Int64 ? static_cast<double>(std::get<std::int64_t>(c)) : std::get<double>(c);
+            dsum += std::get<double>(c);
         } else if (count == 1 || (fn == AggFn::Min ? compare(c, best) < 0 : compare(c, best) > 0)) {
             best = to_value(c);
         }
@@ -208,10 +213,47 @@ struct AggState {
         if (fn == AggFn::Count) return count;
         if (count == 0) return std::monostate{};
         if (fn == AggFn::Sum) return type == Type::Int64 ? Value(isum) : Value(dsum);
-        if (fn == AggFn::Avg) return dsum / static_cast<double>(count);
+        if (fn == AggFn::Avg) return (type == Type::Int64 ? static_cast<double>(wide) : dsum) / static_cast<double>(count);
         return best;
     }
 };
+
+// Hash aggregation: one set of aggregate states per distinct group key, in order of first appearance.
+struct Group {
+    std::vector<Value> keys;
+    std::vector<AggState> states;
+};
+
+std::vector<Group> aggregate(Operator& input, const Plan& plan) {
+    std::vector<AggState> initial;
+    for (const auto& a : plan.aggregates) initial.push_back({a.fn, a.slot, a.type, 0, 0, 0, {}, 0});
+
+    std::vector<Group> groups;
+    if (plan.group_slots.empty()) groups.push_back({{}, initial});   // one row of results even for no input
+    std::unordered_map<std::string, std::size_t> index;
+    std::string key;
+    Row row;
+    while (input.next(row)) {
+        std::size_t g = 0;
+        if (!plan.group_slots.empty()) {
+            key.clear();
+            for (const std::size_t s : plan.group_slots)
+                std::visit([&](const auto& v) {
+                    if constexpr (!std::is_same_v<std::decay_t<decltype(v)>, std::monostate>) append_key(key, v);
+                }, row[s]);
+            const auto [it, added] = index.try_emplace(key, groups.size());
+            if (added) {
+                Group group{{}, initial};
+                for (const std::size_t s : plan.group_slots) group.keys.push_back(to_value(row[s]));
+                groups.push_back(std::move(group));
+            }
+            g = it->second;
+        }
+        for (auto& a : groups[g].states)
+            if (a.fn != AggFn::None) a.add(row);
+    }
+    return groups;
+}
 
 }  // namespace
 
@@ -219,29 +261,30 @@ Result run_row(Reader& reader, const Query& query) {
     const Plan bound = make_plan(reader, query);
     Result result;
     result.names = bound.names;
-
-    std::vector<AggState> aggs;
-    for (const auto& a : bound.aggregates) aggs.push_back({a.fn, a.slot, a.type, 0, 0, 0, {}});
+    const std::uint64_t limit = query.limit.value_or(UINT64_MAX);
+    if (limit == 0) return result;
 
     std::unique_ptr<Operator> plan = std::make_unique<Scan>(reader, bound.columns);
     if (bound.where) plan = std::make_unique<Filter>(std::move(plan), build(*bound.where));
 
-    const std::uint64_t limit = query.limit.value_or(UINT64_MAX);
-    Row row;
-    if (!aggs.empty()) {
-        if (limit == 0) return result;
-        while (plan->next(row))
-            for (auto& a : aggs) a.add(row);
-        result.rows.emplace_back();
-        for (const auto& a : aggs) result.rows.back().push_back(a.result());
+    if (bound.grouped) {
+        for (const auto& group : aggregate(*plan, bound)) {
+            auto& out = result.rows.emplace_back();
+            for (std::size_t i = 0; i < bound.aggregates.size(); ++i)
+                out.push_back(bound.aggregates[i].fn == AggFn::None ? group.keys[bound.aggregates[i].key]
+                                                                    : group.states[i].result());
+        }
     } else {
         plan = std::make_unique<Project>(std::move(plan), bound.output);
-        while (result.rows.size() < limit && plan->next(row)) {
+        const std::uint64_t wanted = bound.order.empty() ? limit : UINT64_MAX;   // sorting needs every row
+        Row row;
+        while (result.rows.size() < wanted && plan->next(row)) {
             auto& out = result.rows.emplace_back();
             out.reserve(row.size());
             for (const auto& c : row) out.push_back(to_value(c));
         }
     }
+    finish_rows(bound, limit, result.rows);
     return result;
 }
 
