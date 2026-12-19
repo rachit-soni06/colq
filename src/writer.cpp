@@ -6,7 +6,7 @@
 
 namespace colq {
 
-void write_table(const std::string& path, const Table& table, std::uint32_t chunk_rows) {
+void write_table(const std::string& path, const Table& table, std::uint32_t chunk_rows, bool compress) {
     if (chunk_rows == 0) throw Error("chunk_rows must be positive");
     const std::size_t rows = table.rows();
     for (const auto& c : table.columns)
@@ -26,7 +26,7 @@ void write_table(const std::string& path, const Table& table, std::uint32_t chun
         for (std::size_t begin = 0; begin < rows; begin += chunk_rows) {
             std::size_t end = std::min<std::size_t>(rows, begin + chunk_rows);
             ChunkMeta ch;
-            std::string payload = encode_chunk(col, begin, end, ch);
+            std::string payload = encode_chunk(col, begin, end, ch, compress);
             ch.offset = offset;
             out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
             offset += payload.size();

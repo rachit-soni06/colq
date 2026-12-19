@@ -193,7 +193,7 @@ void decode_strings(const char* data, std::size_t n, std::uint32_t rows, bool di
 
 }  // namespace
 
-std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, ChunkMeta& meta) {
+std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, ChunkMeta& meta, bool compress) {
     const std::size_t rows = end - begin;
     meta.rows = static_cast<std::uint32_t>(rows);
     ByteWriter w;
@@ -206,7 +206,7 @@ std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, 
             }
             const std::uint64_t base = static_cast<std::uint64_t>(meta.min_i);
             const int width = width_for(static_cast<std::uint64_t>(meta.max_i) - base);
-            if (width < 8) {
+            if (compress && width < 8) {
                 w.put<char>(kPacked);
                 w.put<std::int64_t>(meta.min_i);
                 w.put<std::uint8_t>(static_cast<std::uint8_t>(width));
@@ -238,8 +238,10 @@ std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, 
         }
         case Type::String: {
             w.buf = plain_strings(col, begin, end);
-            std::string packed = dictionary_strings(col, begin, end);
-            if (packed.size() < w.buf.size()) w.buf = std::move(packed);
+            if (compress) {
+                std::string packed = dictionary_strings(col, begin, end);
+                if (packed.size() < w.buf.size()) w.buf = std::move(packed);
+            }
             break;
         }
     }

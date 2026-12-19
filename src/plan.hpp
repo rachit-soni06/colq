@@ -32,6 +32,7 @@ struct Plan {
     std::vector<int> columns;          // file column index for each slot
     std::vector<std::string> names;    // names of the visible result columns
     bool grouped = false;
+    bool skip_chunks = true;
     std::vector<std::size_t> output;   // slots to project, when not grouped
     std::vector<BoundAggregate> aggregates;   // result columns, when grouped
     std::vector<std::size_t> group_slots;

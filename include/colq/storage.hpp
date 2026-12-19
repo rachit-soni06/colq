@@ -10,7 +10,8 @@
 namespace colq {
 
 // Write a whole table to a .colq file.
-void write_table(const std::string& path, const Table& table, std::uint32_t chunk_rows = kDefaultChunkRows);
+void write_table(const std::string& path, const Table& table, std::uint32_t chunk_rows = kDefaultChunkRows,
+                 bool compress = true);
 
 // Parse a CSV file (header row required). Column types are inferred: int64, else double, else string.
 // Empty cells are not NULL: a column with any empty cell becomes a string column. (No NULL support yet.)

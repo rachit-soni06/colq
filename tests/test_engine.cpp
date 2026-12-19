@@ -271,3 +271,23 @@ TEST(query_order_by_with_limit_on_many_rows) {                   // enough rows 
     all.rows.resize(25);                                         // ties keep file order
     CHECK(run(f, parse_sql("SELECT id, k FROM t ORDER BY k DESC LIMIT 25")).rows == all.rows);
 }
+
+TEST(query_switches_change_the_work_but_not_the_answer) {
+    std::vector<std::int64_t> id;
+    std::vector<std::string> word;
+    for (int i = 0; i < 1000; ++i) { id.push_back(i); word.push_back(i % 2 ? "alpha-alpha" : "beta-beta"); }
+    const Table table{{ints("id", id), strings("w", word)}};
+    File small("switch.colq", table, 100);
+    TempFile plain("switch_plain.colq");
+    write_table(plain.path, table, 100, false);
+
+    Query q = parse_sql("SELECT w, count(*) FROM t WHERE id < 150 GROUP BY w");
+    Reader a(small.path), b(small.path), c(plain.path);
+    const auto expected = run_vector(a, q).rows;
+    CHECK(run_vector(c, q).rows == expected);
+    CHECK(c.bytes_read() > 2 * a.bytes_read());
+    q.skip_chunks = false;
+    CHECK(run_vector(b, q).rows == expected);
+    CHECK(run_row(b, q).rows == expected);
+    CHECK(b.bytes_read() > 8 * a.bytes_read());
+}

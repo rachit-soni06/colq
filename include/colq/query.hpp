@@ -61,6 +61,7 @@ struct Query {
     std::vector<std::string> group_by = {};
     std::vector<OrderKey> order_by = {};
     std::vector<std::string> names = {};   // result column names; empty for the defaults
+    bool skip_chunks = true;               // use zone maps; turned off only to measure what they are worth
 };
 
 // The default result column name, such as "runs" or "sum(runs)".

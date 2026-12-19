@@ -54,7 +54,7 @@ struct FileMeta {
 std::uint64_t checksum64(const char* data, std::size_t n);  // XXH64, seed 0
 
 // Encode rows [begin, end) of a column into a chunk payload and fill in its zone map.
-std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, ChunkMeta& meta);
+std::string encode_chunk(const Column& col, std::size_t begin, std::size_t end, ChunkMeta& meta, bool compress = true);
 // Decode a payload and append its values to `out`. Throws colq::Error if the bytes are inconsistent.
 void decode_chunk(Type type, const char* data, std::size_t n, std::uint32_t rows, Column& out);
 

@@ -71,6 +71,7 @@ Plan make_plan(const Reader& reader, const Query& query) {
         throw Error("give either plain columns or aggregates, not both");
 
     Plan plan;
+    plan.skip_chunks = query.skip_chunks;
     plan.grouped = !query.aggregates.empty() || !query.group_by.empty();
     Binder binder{reader, plan.columns};
     if (query.where) plan.where = binder.bind(*query.where);
@@ -189,7 +190,7 @@ bool may_match(const BoundPredicate& p, const Plan& plan, const FileMeta& meta, 
 }  // namespace
 
 bool chunk_may_match(const Plan& plan, const FileMeta& meta, std::size_t chunk) {
-    return !plan.where || may_match(*plan.where, plan, meta, chunk);
+    return !plan.where || !plan.skip_chunks || may_match(*plan.where, plan, meta, chunk);
 }
 
 void trim_rows(const Plan& plan, std::uint64_t limit, std::vector<std::vector<Value>>& rows) {
